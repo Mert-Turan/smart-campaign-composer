@@ -1,0 +1,80 @@
+name: smart-campaign
+
+# Local demo credentials only. PostgreSQL is not published to the host.
+x-backend: &backend
+  build:
+    context: ./backend
+    target: runtime
+  environment:
+    DATABASE_URL: postgres://campaign:campaign@postgres:5432/campaign
+
+x-healthcheck: &healthcheck
+  test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
+  interval: 5s
+  timeout: 3s
+  retries: 5
+  start_period: 20s
+  start_interval: 500ms
+
+services:
+  postgres:
+    image: postgres:17-alpine
+    environment:
+      POSTGRES_USER: campaign
+      POSTGRES_PASSWORD: campaign
+      POSTGRES_DB: campaign
+    volumes:
+      - postgres-data:/var/lib/postgresql/data
+    healthcheck:
+      # Check over TCP: the image's temporary init server listens only on a socket.
+      test: ["CMD", "pg_isready", "-h", "127.0.0.1", "-U", "campaign"]
+      interval: 5s
+      timeout: 3s
+      retries: 10
+      start_period: 30s
+      start_interval: 500ms
+
+  # One-shot: applies migrations and seed data on every start, then exits.
+  migrate:
+    <<: *backend
+    command: ["migrate"]
+    depends_on:
+      postgres:
+        condition: service_healthy
+
+  api:
+    <<: *backend
+    command: ["api"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck: *healthcheck
+
+  worker:
+    <<: *backend
+    command: ["worker"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
+    healthcheck: *healthcheck
+
+  mock-provider:
+    build:
+      context: ./backend
+      target: runtime
+    command: ["mockprovider"]
+    healthcheck: *healthcheck
+
+  web:
+    build: ./web
+    ports:
+      - "127.0.0.1:${WEB_PORT:-8088}:80"
+    depends_on:
+      api:
+        condition: service_healthy
+    healthcheck:
+      <<: *healthcheck
+      test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1/"]
+
+volumes:
+  postgres-data:
