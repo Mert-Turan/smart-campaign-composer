@@ -1,0 +1,173 @@
+// Package smoke checks the running Compose stack. Run it with `make test`:
+// it changes data and expects the isolated test database.
+package smoke
+
+import (
+	"context"
+	"io"
+	"net/http"
+	"os"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+
+	"smartcampaign/internal/database"
+)
+
+func TestServicesRespond(t *testing.T) {
+	client := &http.Client{Timeout: 5 * time.Second}
+	for _, tc := range []struct{ name, url, want string }{
+		{"web page", "http://web/", `<div id="app">`},
+		{"api health through web", "http://web/api/healthz", `"status":"ok"`},
+		{"api readiness through web", "http://web/api/readyz", `"database":"ok"`},
+		{"worker readiness", "http://worker:8080/readyz", `"database":"ok"`},
+		{"mock provider health", "http://mock-provider:8080/healthz", `"status":"ok"`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			res, err := client.Get(tc.url)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer res.Body.Close()
+			body, err := io.ReadAll(res.Body)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if res.StatusCode != http.StatusOK || !strings.Contains(string(body), tc.want) {
+				t.Fatalf("got %d %s, want 200 containing %s", res.StatusCode, body, tc.want)
+			}
+		})
+	}
+}
+
+type customer struct {
+	ID          int64
+	FirstName   *string
+	City        string
+	SMS, Email  bool
+	CartAt      *time.Time
+	CartItems   *int32
+	PurchasedAt *time.Time
+}
+
+func TestSeedMatchesFixtures(t *testing.T) {
+	ctx, pool := openDatabase(t)
+	rows, err := pool.Query(ctx, `SELECT id, first_name, city, sms_consent, email_consent,
+		last_cart_addition_at, cart_item_count, last_purchase_at FROM customers ORDER BY id`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := pgx.CollectRows(rows, pgx.RowToStructByPos[customer])
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	clock := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
+	const never = -1
+	want := []struct {
+		city              string
+		sms, email        bool
+		cartDays, buyDays int
+	}{
+		{"Istanbul", true, true, 5, 8},       // A
+		{"Istanbul", true, true, 6, 2},       // B
+		{"Istanbul", false, true, 10, never}, // C
+		{"Istanbul", true, true, 31, never},  // D
+		{"Ankara", true, true, 3, never},     // E
+		{"Istanbul", true, false, 2, never},  // F
+	}
+	if len(got) != len(want) {
+		t.Fatalf("got %d customers, want %d", len(got), len(want))
+	}
+	daysAgo := func(at *time.Time, days int) bool {
+		if at == nil || days == never {
+			return at == nil && days == never
+		}
+		return at.Equal(clock.Add(-time.Duration(days) * 24 * time.Hour))
+	}
+	for i, w := range want {
+		g := got[i]
+		if g.ID != int64(i+1) || g.FirstName == nil || g.City != w.city || g.SMS != w.sms || g.Email != w.email ||
+			g.CartItems == nil || *g.CartItems != 1 || !daysAgo(g.CartAt, w.cartDays) || !daysAgo(g.PurchasedAt, w.buyDays) {
+			t.Errorf("fixture %c: got %+v, want %+v", 'A'+i, g, w)
+		}
+	}
+}
+
+func TestMigrateAndSeedAreRepeatable(t *testing.T) {
+	ctx, pool := openDatabase(t)
+	const setConsent = "UPDATE customers SET sms_consent = $1 WHERE id = 6"
+	var original bool
+	if err := pool.QueryRow(ctx, "SELECT sms_consent FROM customers WHERE id = 6").Scan(&original); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := pool.Exec(ctx, setConsent, false); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		// The test context may already have expired.
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		if _, err := pool.Exec(ctx, setConsent, original); err != nil {
+			t.Error(err)
+		}
+	})
+
+	// Overlapping runs, as when two stacks start against one database.
+	done := make(chan error, 2)
+	for range 2 {
+		go func() {
+			if err := database.Migrate(ctx, pool); err != nil {
+				done <- err
+				return
+			}
+			done <- database.Seed(ctx, pool)
+		}()
+	}
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	var count int
+	var consent bool
+	if err := pool.QueryRow(ctx, "SELECT count(*), bool_or(sms_consent) FILTER (WHERE id = 6) FROM customers").Scan(&count, &consent); err != nil {
+		t.Fatal(err)
+	}
+	if count != 6 {
+		t.Errorf("got %d customers after reseeding, want 6", count)
+	}
+	if consent {
+		t.Error("reseeding restored a withdrawn consent")
+	}
+}
+
+// testDatabase is set in compose.test.yaml. Development uses a different name.
+const testDatabase = "campaign_test"
+
+// openDatabase fails the test unless the server confirms it is the test database.
+func openDatabase(t *testing.T) (context.Context, *pgxpool.Pool) {
+	t.Helper()
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	t.Cleanup(cancel)
+	if os.Getenv("DATABASE_URL") == "" {
+		t.Fatal("DATABASE_URL is not set, run `make test`")
+	}
+	pool, err := database.Open(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(pool.Close)
+	var name string
+	if err := pool.QueryRow(ctx, "SELECT current_database()").Scan(&name); err != nil {
+		t.Fatal(err)
+	}
+	if name != testDatabase {
+		t.Fatalf("refusing to run against database %q, want %q", name, testDatabase)
+	}
+	return ctx, pool
+}

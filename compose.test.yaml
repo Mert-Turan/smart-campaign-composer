@@ -1,0 +1,40 @@
+# Overrides for the isolated test project. Used by `make test`.
+name: smart-campaign-test
+
+# The smoke tests refuse to run against any other database name.
+x-test-database: &test-database
+  DATABASE_URL: postgres://campaign:campaign@postgres:5432/campaign_test
+
+services:
+  postgres:
+    environment:
+      POSTGRES_DB: campaign_test
+    # In-memory data: tests never touch the development volume.
+    volumes: !override []
+    tmpfs:
+      - /var/lib/postgresql/data
+
+  migrate:
+    environment: *test-database
+
+  api:
+    environment: *test-database
+
+  worker:
+    environment: *test-database
+
+  web:
+    ports: !override []
+
+  test:
+    build:
+      context: ./backend
+      target: test
+    environment: *test-database
+    depends_on:
+      web:
+        condition: service_healthy
+      worker:
+        condition: service_healthy
+      mock-provider:
+        condition: service_healthy
