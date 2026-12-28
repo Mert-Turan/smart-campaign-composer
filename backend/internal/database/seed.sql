@@ -1,7 +1,8 @@
 -- The six acceptance fixtures from PLAN.md. All people are synthetic.
--- Times are relative to a fixed instant T, so every run seeds identical data.
--- Existing rows are left alone: a restart must not undo a consent withdrawal.
-WITH clock AS (SELECT timestamptz '2026-12-28 09:00:00+00' AS t)
+-- Times are relative to $1, the moment a row is first seeded, so a new demo
+-- database is always current. Existing rows are left alone: a restart must not
+-- undo a consent withdrawal or move timestamps.
+WITH clock AS (SELECT $1::timestamptz AS t)
 INSERT INTO customers (id, first_name, city, sms_consent, email_consent,
                        last_cart_addition_at, cart_item_count, last_purchase_at)
 SELECT f.id, f.first_name, f.city, f.sms, f.email,

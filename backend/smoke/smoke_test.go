@@ -54,8 +54,8 @@ type customer struct {
 }
 
 func TestSeedMatchesFixtures(t *testing.T) {
-	ctx, pool := openDatabase(t)
-	rows, err := pool.Query(ctx, `SELECT id, first_name, city, sms_consent, email_consent,
+	ctx, tx := withFixtures(t)
+	rows, err := tx.Query(ctx, `SELECT id, first_name, city, sms_consent, email_consent,
 		last_cart_addition_at, cart_item_count, last_purchase_at FROM customers ORDER BY id`)
 	if err != nil {
 		t.Fatal(err)
@@ -65,7 +65,6 @@ func TestSeedMatchesFixtures(t *testing.T) {
 		t.Fatal(err)
 	}
 
-	clock := time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
 	const never = -1
 	want := []struct {
 		city              string
@@ -86,7 +85,7 @@ func TestSeedMatchesFixtures(t *testing.T) {
 		if at == nil || days == never {
 			return at == nil && days == never
 		}
-		return at.Equal(clock.Add(-time.Duration(days) * 24 * time.Hour))
+		return at.Equal(fixedT.Add(-time.Duration(days) * 24 * time.Hour))
 	}
 	for i, w := range want {
 		g := got[i]
@@ -101,7 +100,8 @@ func TestMigrateAndSeedAreRepeatable(t *testing.T) {
 	ctx, pool := openDatabase(t)
 	const setConsent = "UPDATE customers SET sms_consent = $1 WHERE id = 6"
 	var original bool
-	if err := pool.QueryRow(ctx, "SELECT sms_consent FROM customers WHERE id = 6").Scan(&original); err != nil {
+	var cartAt time.Time
+	if err := pool.QueryRow(ctx, "SELECT sms_consent, last_cart_addition_at FROM customers WHERE id = 6").Scan(&original, &cartAt); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := pool.Exec(ctx, setConsent, false); err != nil {
@@ -124,7 +124,7 @@ func TestMigrateAndSeedAreRepeatable(t *testing.T) {
 				done <- err
 				return
 			}
-			done <- database.Seed(ctx, pool)
+			done <- database.Seed(ctx, pool, time.Now().Add(24*time.Hour))
 		}()
 	}
 	for range 2 {
@@ -135,7 +135,8 @@ func TestMigrateAndSeedAreRepeatable(t *testing.T) {
 
 	var count int
 	var consent bool
-	if err := pool.QueryRow(ctx, "SELECT count(*), bool_or(sms_consent) FILTER (WHERE id = 6) FROM customers").Scan(&count, &consent); err != nil {
+	var cartAfter time.Time
+	if err := pool.QueryRow(ctx, "SELECT (SELECT count(*) FROM customers), sms_consent, last_cart_addition_at FROM customers WHERE id = 6").Scan(&count, &consent, &cartAfter); err != nil {
 		t.Fatal(err)
 	}
 	if count != 6 {
@@ -144,6 +145,31 @@ func TestMigrateAndSeedAreRepeatable(t *testing.T) {
 	if consent {
 		t.Error("reseeding restored a withdrawn consent")
 	}
+	if !cartAfter.Equal(cartAt) {
+		t.Errorf("reseeding moved a timestamp from %s to %s", cartAt, cartAfter)
+	}
+}
+
+// fixedT is the frozen clock for the acceptance fixtures.
+var fixedT = time.Date(2026, 12, 28, 9, 0, 0, 0, time.UTC)
+
+// withFixtures returns a transaction holding only the six fixtures, seeded at
+// fixedT. It is always rolled back, so the shared test data never changes.
+func withFixtures(t *testing.T) (context.Context, pgx.Tx) {
+	t.Helper()
+	ctx, pool := openDatabase(t)
+	tx, err := pool.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = tx.Rollback(context.Background()) })
+	if _, err := tx.Exec(ctx, "DELETE FROM customers"); err != nil {
+		t.Fatal(err)
+	}
+	if err := database.Seed(ctx, tx, fixedT); err != nil {
+		t.Fatal(err)
+	}
+	return ctx, tx
 }
 
 // testDatabase is set in compose.test.yaml. Development uses a different name.

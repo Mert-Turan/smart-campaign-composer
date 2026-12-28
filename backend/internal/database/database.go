@@ -8,8 +8,10 @@ import (
 	"fmt"
 	"io/fs"
 	"os"
+	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/jackc/pgx/v5/pgxpool"
 )
 
@@ -68,8 +70,13 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool) error {
 	})
 }
 
-// Seed inserts missing fixtures and never overwrites existing rows.
-func Seed(ctx context.Context, pool *pgxpool.Pool) error {
-	_, err := pool.Exec(ctx, seedSQL)
+// Execer is satisfied by a pool and by a transaction.
+type Execer interface {
+	Exec(ctx context.Context, sql string, args ...any) (pgconn.CommandTag, error)
+}
+
+// Seed inserts missing fixtures with times relative to at. It never overwrites existing rows.
+func Seed(ctx context.Context, db Execer, at time.Time) error {
+	_, err := db.Exec(ctx, seedSQL, at)
 	return err
 }

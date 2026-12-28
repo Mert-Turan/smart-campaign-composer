@@ -30,7 +30,7 @@ func run(ctx context.Context) error {
 	if err := database.Migrate(ctx, pool); err != nil {
 		return fmt.Errorf("migrations: %w", err)
 	}
-	if err := database.Seed(ctx, pool); err != nil {
+	if err := database.Seed(ctx, pool, time.Now()); err != nil {
 		return fmt.Errorf("seed: %w", err)
 	}
 	return nil
