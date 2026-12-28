@@ -7,8 +7,11 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"smartcampaign/internal/database"
+	"smartcampaign/internal/llm"
+	"smartcampaign/internal/segment"
 	"smartcampaign/internal/service"
 )
 
@@ -30,5 +33,6 @@ func run(ctx context.Context) error {
 
 	mux := service.NewMux()
 	mux.HandleFunc("GET /readyz", service.Readiness(pool.Ping))
+	mux.Handle("/audience/preview", segment.Previewer{Model: llm.Mock{}, DB: pool, Now: time.Now})
 	return service.Serve(ctx, ":8080", mux)
 }

@@ -14,7 +14,7 @@ import (
 func NewMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	mux.HandleFunc("GET /healthz", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ok"})
+		WriteJSON(w, http.StatusOK, map[string]string{"status": "ok"})
 	})
 	return mux
 }
@@ -26,10 +26,10 @@ func Readiness(ping func(context.Context) error) http.HandlerFunc {
 		defer cancel()
 		if err := ping(ctx); err != nil {
 			slog.Warn("readiness check failed", "error", err)
-			writeJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "not_ready", "database": "unavailable"})
+			WriteJSON(w, http.StatusServiceUnavailable, map[string]string{"status": "not_ready", "database": "unavailable"})
 			return
 		}
-		writeJSON(w, http.StatusOK, map[string]string{"status": "ready", "database": "ok"})
+		WriteJSON(w, http.StatusOK, map[string]string{"status": "ready", "database": "ok"})
 	}
 }
 
@@ -53,7 +53,8 @@ func Serve(ctx context.Context, addr string, handler http.Handler) error {
 	return nil
 }
 
-func writeJSON(w http.ResponseWriter, status int, body any) {
+// WriteJSON sends an uncached JSON response.
+func WriteJSON(w http.ResponseWriter, status int, body any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.Header().Set("Cache-Control", "no-store")
 	w.WriteHeader(status)
