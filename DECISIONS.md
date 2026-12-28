@@ -1,6 +1,6 @@
 # Smart Campaign Composer | Architecture decisions
 
-Design baseline before implementation. Every check below is pending. Record measurements, commands and limitations when tests run. [REQUIREMENTS.md](REQUIREMENTS.md) defines the case obligations. The policies below are project choices.
+Design baseline. Checks are pending unless a **Result** says otherwise. Record measurements, commands and limitations when tests run. [REQUIREMENTS.md](REQUIREMENTS.md) defines the case obligations. The policies below are project choices.
 
 ## D1 · One application codebase, separate processes · R01–R02, R12–R14
 
@@ -17,6 +17,22 @@ A combined request could reduce latency and repeated input tokens. Two stages en
 
 **Check** — Start evaluations on day 2. Compare exact customer IDs, channel counts, offer and rendered lengths against independent expectations. Include alternate cities, no matches, injection, an interrupted stream and a 30% brief with a 20% output. Live trials are optional and require a configured API key and explicit approval. Mock evidence establishes contract behavior only.
 
+**Result, first call only** — The model returns three allowlisted conditions and an offer, or a rejection. Go reads city, days and percentage from the brief itself and requires equality, which stops a broadened window or wrong discount. The alternative, trusting any in-range value, would accept 20% for a 30% brief. The cost is that these values must be written explicitly. The mock shares the text reader, so agreement in mock mode proves little. Stubbed wrong outputs test the check. 62 of 62 mock evaluation briefs pass in `make test`.
+
+**Semantic checks** — Equal values are not enough: a model can return the standard rule for customers who did purchase. The backend therefore asks a few questions of the brief itself. Is a cart mentioned? Is the purchase negated? Does each window sit with the cart addition rather than the purchase? Is the city excluded? Is there a number nobody explained, or a listed unsupported criterion? A failure returns 422 before any query. Alternatives: a second model call adds cost and can repeat the same mistake, model-quoted evidence enlarges the contract and still trusts the model, and reusing the mock's closed vocabulary would block most natural wording. The word lists in `semantics.go` are deliberately short, so unlisted criteria pass and some harmless wording is blocked. The checks reduce risk and do not guarantee understanding.
+
+**Channels** — Campaigns always use SMS and email. This is an MVP product choice, not a case requirement. If a brief names a channel, every channel name must belong to an un-negated "SMS and email" pair, otherwise the backend returns 422 whatever the model says. The alternative, a list of restrictive words such as "only", would miss any phrasing not on the list. The cost is that harmless mentions of one channel are refused too.
+
+**Cart activity** — A cart mention next to an explicit other activity, such as viewing, emptying or removing, is refused. No specific addition verb is required, so "left items in their cart" still passes, as would an unlisted activity.
+
+**Strict JSON** — Model output and requests reject duplicate keys, differently cased keys, nulls and invalid UTF-8. The standard decoder accepts all four.
+
+**Content preferences** — The model returns tone and length wishes as quotations, and Go accepts only text found in the brief. Quotations avoid a fixed tone list in the contract. A quotation that mentions customers is refused as misplaced targeting.
+
+**Discount** — Any value above 0% up to 100%, with at most two decimal places, held as integer basis points and written in JSON as a percentage (`12.5`). The earlier 1–90 whole-number limit had no basis in the case. More decimals are refused, never rounded. A minus sign anywhere on the percentage is refused, and so is a dash that could be one.
+
+**Window** — 1 to 365 days is an MVP product choice, not a case requirement. It also keeps the duration far from overflow.
+
 ## D3 · Audience and personalization · R03, R05–R08
 
 For the cart example, freeze preview time T in UTC. Include both ends of [T − 720 hours, T]. Require a non-empty cart and no purchase at or after the latest addition through T. Prior purchasers and people with no purchases can qualify. Show this interpretation, including the non-empty-cart condition, in the preview. It narrows the example audience and must never apply to unrelated campaigns.
@@ -26,6 +42,10 @@ Use a separate greeting field for `{{first_name}}`. Keep the SMS and email bodie
 Edits invalidate the preview. At approval recheck current audience membership, names, consent and assignments against the reviewed snapshot, including intervening purchases. Require review if anything relevant changed. Freeze recipients and rendered messages together. For queued cart reminders suppress new sends after purchase or an empty or unverifiable cart. Recheck consent before every attempt. An in-flight request cannot be recalled. Resolve ambiguous earlier attempts under D6.
 
 **Check** — Use the six-row PLAN fixture, exact time boundaries and a 5,000-person cohort with one overflowing name. Test a missing name, literal braces, a stale approval and a purchase between two channel attempts. A changed name after approval cannot mutate an approved payload.
+
+**Result, audience only** — One fixed parameterized query serves every rule, so there is no SQL builder. Exact IDs pass for the acceptance example, both sides of the 720-hour boundary at microsecond precision, cart states, purchase order and consent. The schema keeps only the latest purchase, so a purchase recorded after T also excludes a customer.
+
+**Time** — The API reads the real UTC clock once per preview. Seed times are relative to first insertion, and tests pass a fixed T. A configurable API clock would keep old demo data matching but could hide real time from consent and purchase checks later. A kept demo database therefore ages out of the window.
 
 ## D4 · Durable PostgreSQL jobs · R08–R11
 

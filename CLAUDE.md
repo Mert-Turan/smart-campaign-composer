@@ -1,6 +1,6 @@
 # Smart Campaign Composer | Working instructions
 
-The infrastructure foundation runs: Compose stack, migrations, six seed fixtures, health endpoints and a readiness page. Campaign generation, approval, delivery and CI do not exist yet. Reading this file does not start implementation.
+The Compose stack, migrations, six seed fixtures, health endpoints, a readiness page and a backend audience preview with a mock model run. Draft generation, campaign persistence, approval, delivery, live Claude calls and CI do not exist yet. Reading this file does not start implementation.
 
 ## Before changing anything
 
@@ -16,14 +16,18 @@ The infrastructure foundation runs: Compose stack, migrations, six seed fixtures
 | Check whitespace | `git diff --check`, `git diff --cached --check` | Available in Git |
 | Start stack | `docker compose up --build` | Available. Web on http://localhost:8088, override with `WEB_PORT`. Without `--build`, source changes are not picked up. |
 | Check readiness | `curl -i http://localhost:8088/api/readyz` | Available. 200 when the database answers, otherwise 503. |
-| Run suite | `make test` | Available. Runs `go vet`, unit and smoke tests in the isolated `smart-campaign-test` project. No browser test yet. Force mock mode once an LLM adapter exists. |
+| Preview an audience | `POST /api/audience/preview` with `{"brief":"..."}` | Available, mock model only. Example and supported briefs in [README.md](README.md). |
+| Run suite | `make test` | Available. Runs `go vet`, unit, PostgreSQL, mock evaluation and smoke tests in the isolated `smart-campaign-test` project. No browser test yet. Force mock mode once a live adapter exists. |
 
 Update this table as commands become runnable. The direct Compose equivalent is in [README.md](README.md). Never invent passing results. Report what was run, actual outcomes, outstanding risks and how the developer can reproduce the check. Keep personal review separate from automated checks.
 
 ## Architecture and rules
 
 - Layout: `backend/cmd/` holds one main per process (`api`, `worker`, `migrate`, `mockprovider`), `backend/internal/` shared code, `backend/smoke/` stack tests, `web/` the Vue app. Add schema changes as new numbered files in `backend/internal/database/migrations/`. Never edit an applied one.
-- Seed times derive from the fixed instant T = 2026-12-28 09:00 UTC. Seeding inserts missing rows only and must not overwrite existing state.
+- `internal/brief` reads explicit facts from text, `internal/percent` holds exact discounts in basis points (JSON carries the percentage), `internal/llm` holds model adapters, `internal/segment` owns the contract, validation, audience query and endpoint. Adapters return raw JSON and never bypass `segment`.
+- The API uses the real UTC clock. Seed times are relative to first insertion. Tests pass T = 2026-12-28 09:00 UTC explicitly inside a rolled-back transaction (`withFixtures`). Never add a clock override to the API. Seeding inserts missing rows only and must not overwrite existing state.
+- `segment/semantics.go` and `segment/channels.go` hold a few critical contradiction checks for any model. Keep them short and do not copy the mock's grammar into them. Add a stub-model test for each new check.
+- Never let the mock ignore an unknown word, and never add adjectives to its filler words. Tone words count only when tied to the message. Add new wording to `mock.go`, `briefs.json` and the README together.
 - Vue 3 and TypeScript display previews and SSE progress. Go owns validation, approval and dispatch. API and worker share a codebase. PostgreSQL stores revisions, deliveries and channel timing. Use a separate mock HTTP provider.
 - Treat briefs, generated JSON and names as untrusted. Validate rules before compiling parameterized queries. No model-generated SQL, recipient lists sent to the model, consent override or sending tools.
 - Use separate targeting and drafting calls. Stop on ambiguous, invalid or empty targeting. Never approve partial output. Limit `{{first_name}}` to a greeting field. Show named and neutral previews and counts. Validate final Unicode code points in Go and Vue, with caps of 160 for SMS and 80 for email subjects.
