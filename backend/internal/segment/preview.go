@@ -93,8 +93,43 @@ func (p Previewer) Preview(ctx context.Context, text string) (*Preview, error) {
 		return nil, &Error{Code: codeDatabaseDown, Message: "The audience could not be calculated. Try again."}
 	}
 
-	preview := &Preview{
-		Status: "eligible",
+	preview := Describe(rule, result.Preferences, at, Count(recipients))
+	if preview.Status == "eligible" {
+		if preview.CampaignID, err = save(ctx, p.DB, text, result, at, recipients); err != nil {
+			slog.Error("saving the campaign failed", "error", err)
+			return nil, &Error{Code: codeDatabaseDown, Message: "The audience could not be calculated. Try again."}
+		}
+	}
+	return preview, nil
+}
+
+// Count sums up an audience. A person counts once per channel they consented to.
+func Count(recipients []Recipient) Counts {
+	counts := Counts{MatchedCustomers: len(recipients)}
+	for _, r := range recipients {
+		if r.SMS {
+			counts.EligibleSMS++
+		}
+		if r.Email {
+			counts.EligibleEmail++
+		}
+	}
+	counts.PlannedDeliveries = counts.EligibleSMS + counts.EligibleEmail
+	return counts
+}
+
+// Describe explains a validated rule and its audience to the marketer.
+func Describe(rule Rule, preferences []string, at time.Time, counts Counts) *Preview {
+	status := "eligible"
+	switch {
+	case counts.MatchedCustomers == 0:
+		status = "no_matches"
+	case counts.PlannedDeliveries == 0:
+		status = "no_consent"
+	}
+	return &Preview{
+		Status:   status,
+		Audience: counts,
 		Targeting: Targeting{
 			City: rule.City, WindowDays: rule.WindowDays, WindowStart: rule.windowStart(at), EvaluatedAt: at,
 			Conditions: []string{
@@ -106,31 +141,8 @@ func (p Previewer) Preview(ctx context.Context, text string) (*Preview, error) {
 			},
 		},
 		Offer:              Offer{Type: "percentage_discount", Percent: rule.Percent},
-		ContentPreferences: append([]string{}, result.Preferences...), // never null in JSON
+		ContentPreferences: append([]string{}, preferences...), // never null in JSON
 	}
-	counts := &preview.Audience
-	counts.MatchedCustomers = len(recipients)
-	for _, r := range recipients {
-		if r.SMS {
-			counts.EligibleSMS++
-		}
-		if r.Email {
-			counts.EligibleEmail++
-		}
-	}
-	counts.PlannedDeliveries = counts.EligibleSMS + counts.EligibleEmail
-	switch {
-	case counts.MatchedCustomers == 0:
-		preview.Status = "no_matches"
-	case counts.PlannedDeliveries == 0:
-		preview.Status = "no_consent"
-	default:
-		if preview.CampaignID, err = save(ctx, p.DB, text, result, at, recipients); err != nil {
-			slog.Error("saving the campaign failed", "error", err)
-			return nil, &Error{Code: codeDatabaseDown, Message: "The audience could not be calculated. Try again."}
-		}
-	}
-	return preview, nil
 }
 
 func dayCount(n int) string {

@@ -69,6 +69,9 @@ func TestAudienceRules(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			for i := range got {
+				got[i].FirstName = nil // names are not part of the rule
+			}
 			if !reflect.DeepEqual(got, tc.want) {
 				t.Errorf("got %v, want %v", got, tc.want)
 			}

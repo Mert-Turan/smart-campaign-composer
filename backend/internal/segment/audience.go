@@ -10,6 +10,7 @@ import (
 // Recipient is a matched customer with channel eligibility. It never leaves the backend.
 type Recipient struct {
 	ID         int64
+	FirstName  *string
 	SMS, Email bool
 }
 
@@ -17,7 +18,7 @@ type Recipient struct {
 // time and cart count (unknown) fail their comparisons and are excluded. Only the
 // latest purchase is stored, so one recorded after $3 also excludes the customer.
 const audienceSQL = `
-SELECT id, sms_consent, email_consent
+SELECT id, first_name, sms_consent, email_consent
 FROM customers
 WHERE city = $1
   AND last_cart_addition_at BETWEEN $2 AND $3
