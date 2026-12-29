@@ -4,11 +4,12 @@ import type { Content, Revision, Tally } from '../lib/contentApi.ts'
 import { MAX_SMS, render } from '../lib/render.ts'
 import AppIcon from './AppIcon.vue'
 
-const props = defineProps<{ content: Content; saved: Revision | null; dirty: boolean; generating: boolean }>()
+const props = defineProps<{ content: Content; saved: Revision | null; dirty: boolean; generating: boolean; blocked: string }>()
+defineEmits<{ review: [] }>()
 
 const named = ref(true)
-const exampleName = ref('Zeynep')
-const message = computed(() => render(props.content, named.value ? exampleName.value : ''))
+const exampleName = ref('Mert')
+const message = computed(() => render(props.content, named.value ? exampleName.value : null))
 
 const neutral = (tally: Tally) => tally.neutral_missing_name + tally.neutral_too_long
 const reason = ({ neutral_missing_name: missing, neutral_too_long: long }: Tally) =>
@@ -24,23 +25,27 @@ const reason = ({ neutral_missing_name: missing, neutral_too_long: long }: Tally
       <label><input v-model="named" type="radio" name="version" :value="true" /><span>With a name</span></label>
       <label><input v-model="named" type="radio" name="version" :value="false" /><span>Without a name</span></label>
     </fieldset>
-    <label v-if="named" class="example">
-      Example name
-      <input v-model="exampleName" type="text" maxlength="200" autocomplete="off" />
-    </label>
+    <template v-if="named">
+      <label class="example">
+        Example name
+        <input v-model="exampleName" type="text" maxlength="200" autocomplete="off" aria-describedby="example-note" />
+      </label>
+      <p id="example-note" class="note">Type any name to try it. This changes only the preview.</p>
+    </template>
 
     <!-- Names and drafts are plain text everywhere, never HTML. -->
     <section aria-label="SMS preview">
-      <p class="channel">SMS <span>{{ message.smsLength }} / {{ MAX_SMS }}</span></p>
-      <p class="bubble">{{ message.sms }}</p>
-      <p v-if="named && message.smsTooLongWithName" class="note">This name doesn’t fit, so the customer gets the SMS without a name.</p>
+      <p class="channel">SMS <span>{{ message.sms.length }} / {{ MAX_SMS }}</span></p>
+      <p class="message-sms">{{ message.sms.text }}</p>
+      <p v-if="named && message.sms.variant === 'neutral_too_long'" class="note">This name doesn’t fit, so the customer gets the SMS without a name.</p>
     </section>
     <section aria-label="Email preview">
       <p class="channel">Email</p>
-      <div class="email">
-        <p class="subject">{{ content.email_subject }}</p>
-        <p class="body">{{ message.emailBody }}</p>
+      <div class="message-email">
+        <p>{{ content.email_subject }}</p>
+        <p>{{ message.email.text }}</p>
       </div>
+      <p v-if="named && message.email.variant === 'neutral_too_long'" class="note">This name doesn’t fit, so the customer gets the email without a name.</p>
     </section>
 
     <div v-if="saved && !generating" class="who">
@@ -67,8 +72,8 @@ const reason = ({ neutral_missing_name: missing, neutral_too_long: long }: Tally
     </div>
 
     <div class="next">
-      <button type="button" class="button primary" disabled aria-describedby="review-note">Continue to review<AppIcon name="arrow" /></button>
-      <p id="review-note" class="note">Approval and sending aren’t available yet.</p>
+      <button type="button" class="button primary" :disabled="blocked !== ''" aria-describedby="review-note" @click="$emit('review')">Continue to review<AppIcon name="arrow" /></button>
+      <p id="review-note" class="note">{{ blocked || 'Nothing is sent before you approve.' }}</p>
     </div>
   </div>
 </template>
@@ -136,31 +141,6 @@ section {
   color: var(--muted);
   font-size: 14px;
   font-variant-numeric: tabular-nums;
-}
-.bubble,
-.email {
-  min-height: 24px;
-  overflow-wrap: anywhere;
-  white-space: pre-wrap;
-}
-.bubble {
-  padding: 13px 16px;
-  border-radius: 18px 18px 18px 5px;
-  background: var(--accent-soft);
-}
-.email {
-  border: 1px solid var(--border);
-  border-radius: 14px;
-}
-.subject {
-  min-height: 24px;
-  padding: 12px 16px;
-  border-bottom: 1px solid var(--border);
-  font-weight: 600;
-}
-.body {
-  min-height: 96px;
-  padding: 14px 16px 18px;
 }
 .note {
   margin-top: 8px;

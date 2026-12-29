@@ -103,7 +103,7 @@ export async function* readEvents(body: ReadableStream<Uint8Array>): AsyncGenera
   }
 }
 
-function parse(text: string): unknown {
+export function parse(text: string): unknown {
   try {
     return JSON.parse(text)
   } catch {
@@ -115,7 +115,7 @@ const isField = (value: unknown): value is ContentField => contentFields.some((f
 const isTally = (value: unknown) =>
   isRecord(value) && [value.personalized, value.neutral_missing_name, value.neutral_too_long].every(isCount)
 
-function isRevision(body: unknown): body is Revision {
+export function isRevision(body: unknown): body is Revision {
   if (!isRecord(body)) return false
   const { revision, content, assignments } = body
   return (

@@ -2,13 +2,15 @@
 import { computed, nextTick, ref, useTemplateRef } from 'vue'
 import type { Failure, Problem } from '../lib/audienceApi.ts'
 import { briefLength as length } from '../lib/brief.ts'
-import type { Content, ContentField } from '../lib/contentApi.ts'
+import type { Content, ContentField, Revision } from '../lib/contentApi.ts'
 import { describeContentFailure } from '../lib/failureText.ts'
 import { MAX_SMS, MAX_SUBJECT, neutralSmsLength } from '../lib/render.ts'
 import AppIcon from './AppIcon.vue'
 import ConfirmStrip from './ConfirmStrip.vue'
 import FailureNotice from './FailureNotice.vue'
+import GreetingField from './GreetingField.vue'
 import MessageField from './MessageField.vue'
+import NewerVersion from './NewerVersion.vue'
 
 const props = defineProps<{
   content: Content
@@ -21,8 +23,9 @@ const props = defineProps<{
   writing: ContentField | null
   failure: Failure | null
   problems: Problem[]
+  newer: { revision: Revision; cause: 'changed' | 'finished' } | null
 }>()
-const emit = defineEmits<{ edit: [field: ContentField, text: string]; save: []; generate: []; cancel: [] }>()
+const emit = defineEmits<{ edit: [field: ContentField, text: string]; save: []; generate: []; cancel: []; resolve: [choice: 'newer' | 'mine'] }>()
 
 const confirming = ref(false)
 const confirmation = useTemplateRef('confirmation')
@@ -30,6 +33,7 @@ const regenerateButton = useTemplateRef('regenerateButton')
 
 const state = computed(() => {
   if (props.generating) return 'Writing drafts'
+  if (props.newer) return 'Two versions'
   if (!props.ready) return 'No drafts yet'
   if (props.saving) return 'Saving'
   return props.dirty ? 'Unsaved changes' : 'Saved'
@@ -59,7 +63,7 @@ function replace() {
 }
 function save() {
   if (confirming.value) confirmation.value?.focus() // answer the open question first
-  else if (props.dirty && !props.saving) emit('save')
+  else if (props.dirty && !props.saving && !props.newer) emit('save')
 }
 </script>
 
@@ -72,8 +76,10 @@ function save() {
 
     <FailureNotice v-if="failure" class="notice" v-bind="describeContentFailure(failure)" />
 
+    <NewerVersion v-if="newer" class="notice" v-bind="newer" :has-draft="ready" @resolve="$emit('resolve', $event)" />
+
     <section class="pair" aria-label="Greeting">
-      <MessageField label="Greeting with a name" v-bind="field('greeting')" note="{{first_name}} becomes the customer’s name." />
+      <GreetingField v-bind="field('greeting')" />
       <MessageField label="Greeting without a name" v-bind="field('neutral_greeting')" note="Used when a name is missing or too long." />
     </section>
 
@@ -106,11 +112,11 @@ function save() {
     />
     <div class="actions">
       <button v-if="generating" type="button" class="link" @click="$emit('cancel')">Cancel</button>
-      <button v-else-if="ready" ref="regenerateButton" type="button" class="link" :disabled="saving || confirming" @click="regenerate">
+      <button v-else-if="ready" ref="regenerateButton" type="button" class="link" :disabled="saving || confirming || !!newer" @click="regenerate">
         Generate new drafts
       </button>
       <button v-if="!ready && !generating" type="button" class="button primary" @click="$emit('generate')">Generate drafts</button>
-      <button v-else type="submit" class="button primary" :class="{ loading: saving }" :aria-disabled="!dirty || saving || generating || confirming">
+      <button v-else type="submit" class="button primary" :class="{ loading: saving }" :aria-disabled="!dirty || saving || generating || confirming || !!newer">
         {{ saving ? 'Saving' : 'Save changes' }}
       </button>
     </div>

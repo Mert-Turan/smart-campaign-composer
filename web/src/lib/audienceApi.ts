@@ -32,8 +32,14 @@ export interface Failure {
   criterion?: string
   phrase?: string
   problems?: Problem[]
-  /** The latest stored revision, sent with content_changed. */
-  revision?: number
+  /** Reviewed customers who changed, sent with audience_changed. */
+  changes?: AudienceChanges
+}
+
+export interface AudienceChanges {
+  left_segment: number
+  consent_withdrawn: number
+  name_changed: number
 }
 
 /** A field of the drafts that did not pass backend validation. */
@@ -88,13 +94,13 @@ export function readFailure(status: number, body: unknown): Failure {
       phrase: optionalText(error.phrase),
     }
     if (Array.isArray(error.problems)) failure.problems = error.problems.filter(isProblem)
-    if (isCount(error.revision)) failure.revision = error.revision
+    if (isChanges(error.changes)) failure.changes = error.changes
     return failure
   }
   return { code: status >= 502 && status <= 504 ? 'service_unavailable' : 'unexpected_response' }
 }
 
-function isPreview(body: unknown): body is AudiencePreview {
+export function isPreview(body: unknown): body is AudiencePreview {
   if (!isRecord(body)) return false
   const { campaign_id, status, targeting, offer, audience, content_preferences } = body
   return (
@@ -136,6 +142,8 @@ export const isRecord = (value: unknown): value is Record<string, unknown> => ty
 export const isCount = (value: unknown): value is number => Number.isSafeInteger(value) && (value as number) >= 0
 const isProblem = (value: unknown): value is Problem =>
   isRecord(value) && typeof value.field === 'string' && typeof value.message === 'string'
-const isDate = (value: unknown) => typeof value === 'string' && !Number.isNaN(Date.parse(value))
+const isChanges = (value: unknown): value is AudienceChanges =>
+  isRecord(value) && [value.left_segment, value.consent_withdrawn, value.name_changed].every(isCount)
+export const isDate = (value: unknown) => typeof value === 'string' && !Number.isNaN(Date.parse(value))
 const isTextList = (value: unknown) => Array.isArray(value) && value.every((item) => typeof item === 'string')
 const optionalText = (value: unknown) => (typeof value === 'string' && value !== '' ? value : undefined)

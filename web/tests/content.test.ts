@@ -1,9 +1,11 @@
 import assert from 'node:assert/strict'
 import { afterEach, mock, test } from 'node:test'
 import { ref } from 'vue'
-import { generateContent, saveContent, type Content, type OnDelta, type RevisionOutcome } from '../src/lib/contentApi.ts'
+import cases from './render.json' with { type: 'json' }
+import type { Campaign, CampaignOutcome } from '../src/lib/campaignApi.ts'
+import { generateContent, saveContent, type Content, type OnDelta, type Revision, type RevisionOutcome } from '../src/lib/contentApi.ts'
 import { describeContentFailure } from '../src/lib/failureText.ts'
-import { neutralSmsLength, render } from '../src/lib/render.ts'
+import { joinGreeting, neutralSmsLength, render, splitGreeting, type Message } from '../src/lib/render.ts'
 import { useContentDraft } from '../src/lib/useContentDraft.ts'
 
 const content: Content = {
@@ -73,17 +75,31 @@ test('errors before the stream and from saving keep their details', async () => 
   assert.deepEqual(JSON.parse((post.mock.calls[0].arguments as unknown as [string, RequestInit])[1].body as string), { base_revision: 3, content })
 })
 
+type Text = string | { repeat: string; times: number }
+const expand = (text: Text) => (typeof text === 'string' ? text : text.repeat.repeat(text.times))
+
 test('renders like the backend', () => {
-  assert.deepEqual(render(content, ' Zeynep '), {
-    sms: 'Selam Zeynep, %30 indirim 🎉', smsLength: 27, smsTooLongWithName: false, emailBody: 'Selam Zeynep,\n\nİlk satır\n\n%30 indirim',
-  })
-  assert.equal(render(content, ' ').sms, 'Selam, %30 indirim 🎉')
-  assert.equal(render(content, '$& {{first_name}}').sms, 'Selam $& {{first_name}}, %30 indirim 🎉')
-  // "Selam ," and a space leave 160 - 8 - 13 = 139 code points for the name.
-  assert.equal(render(content, 'ğ'.repeat(139)).smsLength, 160)
-  const long = render(content, 'ğ'.repeat(140))
-  assert.deepEqual([long.smsTooLongWithName, long.sms, long.emailBody.includes('ğ')], [true, 'Selam, %30 indirim 🎉', true])
+  for (const { case: title, name, sms_body, email_body, sms, email } of cases as {
+    case: string; name: Text | null; sms_body?: Text; email_body?: Text; sms: Partial<Message>; email: Partial<Message>
+  }[]) {
+    const got = render(
+      { ...content, greeting: 'Merhaba {{first_name}},', neutral_greeting: 'Merhaba,', sms_body: expand(sms_body ?? '%30 indirim'), email_body: expand(email_body ?? '%30 indirim') },
+      name === null ? null : expand(name),
+    )
+    for (const [want, message] of [[sms, got.sms], [email, got.email]] as const) {
+      assert.deepEqual(message, { ...message, ...want }, title)
+      assert.equal(message.length, [...message.text].length, title)
+    }
+  }
   assert.equal(neutralSmsLength(content), 20)
+})
+
+test('the name in a greeting cannot be broken by editing', () => {
+  assert.deepEqual(splitGreeting('Selam {{first_name}}, hoş geldin'), { before: 'Selam ', after: ', hoş geldin' })
+  for (let n = 0; n < 14; n++) assert.deepEqual(splitGreeting('Selam ' + '{{first_name}}'.slice(0, n)), { before: 'Selam ', after: '' })
+  assert.equal(joinGreeting('Selam Mert ', '!'), 'Selam Mert {{first_name}}!')
+  assert.equal(joinGreeting('', ''), '{{first_name}}')
+  assert.equal(joinGreeting('Hi {{first_name}}', ' {{first_name}},'), 'Hi {{first_name}} ,')
 })
 
 function setup() {
@@ -95,11 +111,17 @@ function setup() {
     new Promise<RevisionOutcome>((resolve) => {
       list.push({ args, signal, delta, answer: async (outcome) => { resolve(outcome); await new Promise(setImmediate) } })
     })
+  let stored: CampaignOutcome = { ok: false, failure: { code: 'network' } }
+  /** What the next read of the campaign returns. */
+  const server = (latest: Revision | null, state = 'draft') => {
+    stored = { ok: true, campaign: { state, content: latest } as Campaign }
+  }
   const state = useContentDraft(id, {
+    loadCampaign: async () => stored,
     generateContent: (campaign, delta, signal) => track(generations, [campaign], signal, delta),
     saveContent: (campaign, base, text, signal) => track(saves, [campaign, base, text], signal),
   })
-  return { id, generations, saves, state }
+  return { id, generations, saves, state, server }
 }
 const done = (n: number, changes?: Partial<Content>) => ({ ok: true, revision: revision(n, changes) }) as const
 const failed = (failure: object) => ({ ok: false, failure }) as RevisionOutcome
@@ -179,12 +201,87 @@ test('saving validates, keeps later typing and survives a conflict', async () =>
   assert.deepEqual([state.content.value.sms_body, state.dirty.value], ['%30 ab', true])
 
   void state.save()
-  await saves[2].answer(failed({ code: 'content_changed', revision: 7 }))
-  assert.equal(state.content.value.sms_body, '%30 ab')
-  void state.save()
-  assert.equal(saves[3].args[1], 7)
-  await saves[3].answer(done(8, { sms_body: '%30 ab' }))
+  assert.equal(saves[2].args[1], 2)
+  await saves[2].answer(done(3, { sms_body: '%30 ab' }))
   assert.deepEqual([state.dirty.value, state.edited.value], [false, true])
+})
+
+const settle = () => new Promise(setImmediate)
+
+test('a newer revision is never replaced without a decision', async () => {
+  for (const choice of ['newer', 'mine'] as const) {
+    const { generations, saves, state, server } = setup()
+    void state.generate()
+    await generations[0].answer(done(1))
+    state.edit('sms_body', '%30 mine')
+    server(revision(7, { sms_body: '%30 theirs' }))
+    void state.save()
+    await saves[0].answer(failed({ code: 'content_changed' }))
+    assert.equal(state.newer.value?.revision.revision, 7)
+    assert.equal(state.content.value.sms_body, '%30 mine')
+    void state.save()
+    void state.generate()
+    assert.deepEqual([saves.length, generations.length], [1, 1]) // both wait for the decision
+
+    state.resolve(choice)
+    assert.equal(state.newer.value, null)
+    assert.equal(state.content.value.sms_body, choice === 'mine' ? '%30 mine' : '%30 theirs')
+    assert.equal(state.dirty.value, choice === 'mine')
+    void state.save()
+    assert.equal(saves.length, choice === 'mine' ? 2 : 1)
+    if (choice === 'mine') assert.equal(saves[1].args[1], 7)
+  }
+})
+
+test('a conflict stays a conflict while the newer revision cannot be loaded', async () => {
+  const { generations, saves, state } = setup()
+  void state.generate()
+  await generations[0].answer(done(1))
+  state.edit('sms_body', '%30 mine')
+  for (const n of [0, 1]) {
+    void state.save()
+    await saves[n].answer(failed({ code: 'content_changed' }))
+    assert.equal(state.failure.value?.code, 'content_changed')
+    assert.equal(saves[n].args[1], 1) // never moves to a revision nobody saw
+  }
+})
+
+test('a draft stored despite the cancellation is offered', async () => {
+  const { generations, state, server } = setup()
+  server(null)
+  void state.generate()
+  state.cancel()
+  await settle()
+  assert.deepEqual([state.newer.value, state.failure.value], [null, null])
+
+  server(revision(1))
+  void state.generate()
+  state.cancel()
+  await settle()
+  assert.equal(state.newer.value?.cause, 'finished')
+  assert.equal(state.saved.value, null)
+  state.resolve('mine') // there is nothing of their own to keep
+  assert.ok(state.newer.value)
+  state.resolve('newer')
+  assert.deepEqual([state.content.value, state.saved.value?.revision], [content, 1])
+
+  // The same after a lost connection, with edits that must survive.
+  state.edit('email_subject', 'Benim konum')
+  server(revision(2, { email_subject: 'Yeni' }))
+  void state.generate()
+  await generations[2].answer(failed({ code: 'interrupted' }))
+  await settle()
+  assert.deepEqual([state.newer.value?.revision.revision, state.content.value.email_subject], [2, 'Benim konum'])
+})
+
+test('an approval elsewhere is reported', async () => {
+  const { generations, state, server } = setup()
+  server(revision(1), 'queued')
+  void state.generate()
+  state.cancel()
+  await settle()
+  assert.equal(state.failure.value?.code, 'campaign_approved')
+  assert.equal(generations.length, 1)
 })
 
 test('every content failure has a title and a next step', () => {

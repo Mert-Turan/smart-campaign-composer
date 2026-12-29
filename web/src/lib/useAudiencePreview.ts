@@ -37,8 +37,17 @@ export function useAudiencePreview(brief: Readonly<Ref<string>>, request = previ
     preview.value = null
   }
 
+  /** Shows a stored campaign's result. Set its brief first: a changed brief discards results. */
+  function restore(stored: AudiencePreview) {
+    current?.abort()
+    current = null
+    loading.value = false
+    failure.value = null
+    preview.value = stored // directly, so the drafts of the same campaign stay
+  }
+
   watch(brief, invalidate, { flush: 'sync' })
   onScopeDispose(invalidate)
 
-  return { loading: readonly(loading), failure, preview, analyze, invalidate }
+  return { loading: readonly(loading), failure, preview, analyze, invalidate, restore }
 }

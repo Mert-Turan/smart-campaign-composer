@@ -2,7 +2,6 @@
 import AppIcon from './AppIcon.vue'
 
 const steps = ['Audience', 'Content', 'Review & send']
-const available = 2 // approval and sending come later
 defineProps<{ current: number }>()
 </script>
 
@@ -16,8 +15,7 @@ defineProps<{ current: number }>()
       <li v-for="(step, index) in steps" :key="step" :aria-current="index === current ? 'step' : undefined" :class="{ done: index < current }">
         <span class="number" aria-hidden="true">{{ index + 1 }}</span>
         {{ step }}
-        <span v-if="index >= available" class="visually-hidden">(not available yet)</span>
-        <span v-else-if="index < current" class="visually-hidden">(done)</span>
+        <span v-if="index < current" class="visually-hidden">(done)</span>
       </li>
     </ol>
     <p class="mode"><AppIcon name="flask" />Mock mode</p>

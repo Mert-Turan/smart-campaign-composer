@@ -1,4 +1,4 @@
-import type { Failure } from './audienceApi'
+import type { AudienceChanges, Failure } from './audienceApi'
 
 const byCriterion: Record<string, Record<string, string>> = {
   ambiguous_targeting: {
@@ -49,9 +49,10 @@ const byContentCode: Record<string, { title: string; detail: string }> = {
   invalid_content: { title: 'Some fields need a change', detail: 'Fix the marked fields, then save again.' },
   invalid_model_output: { title: 'The drafts didn’t pass our checks', detail: 'They were not kept. Generate them again.' },
   model_unavailable: { title: 'The language model didn’t finish the drafts', detail: again },
-  interrupted: { title: 'The connection was lost while writing', detail: 'The unfinished drafts were not kept. Generate them again.' },
+  interrupted: { title: 'The connection was lost while writing', detail: 'Generate the drafts again.' },
   generation_superseded: { title: 'Another generation took over', detail: 'Drafts for this campaign were requested somewhere else.' },
-  content_changed: { title: 'A newer version of these messages exists', detail: 'Your text is still here. Save again to replace the newer version with it.' },
+  content_changed: { title: 'A newer version of these messages exists', detail: 'It couldn’t be loaded. Your text is still here. Save again to see the newer version.' },
+  campaign_approved: { title: 'This campaign is already approved', detail: 'Its messages can no longer change.' },
   campaign_not_found: { title: 'This audience preview has expired', detail: 'Go back, edit the brief and analyze it again.' },
   network: { title: byCode.network.title, detail: 'Your text is unchanged. Check your connection, then try again.' },
 }
@@ -60,3 +61,48 @@ const byContentCode: Record<string, { title: string; detail: string }> = {
 export function describeContentFailure({ code }: Failure): { title: string; detail: string } {
   return byContentCode[code] ?? { title: byCode[code]?.title ?? 'That didn’t work', detail: again }
 }
+
+const unsent = 'Nothing was sent. Wait a moment, then try again.'
+
+const byReviewCode: Record<string, { title: string; detail: string }> = {
+  content_changed: { title: 'Newer messages were saved', detail: 'You reviewed an older version. Load the newest one and check it before you approve.' },
+  campaign_approved: { title: 'This campaign is already approved', detail: 'Load its delivery status.' },
+  audience_empty: { title: 'Nobody in this audience can be messaged', detail: 'Go back and edit the brief.' },
+  content_missing: { title: 'There are no saved messages yet', detail: 'Go back and generate the drafts.' },
+  invalid_content: { title: 'The messages no longer pass our checks', detail: 'Go back, edit them and save again.' },
+  campaign_not_found: { title: 'This campaign doesn’t exist', detail: 'Check the address, or start with a new brief.' },
+  // The approval may have succeeded, so this must not claim that nothing was sent.
+  network: { title: 'The server didn’t answer', detail: 'We don’t know if your last step went through. Try again: approving twice never sends a message twice.' },
+}
+
+/** For opening, refreshing and approving a stored campaign. */
+export function describeReviewFailure({ code, changes }: Failure): { title: string; detail: string } {
+  if (code === 'audience_changed') {
+    return {
+      title: 'The audience changed since you reviewed it',
+      detail: `${changes ? describeChanges(changes) : 'It was updated in the meantime.'} Nothing was sent. Update the audience and check the new numbers.`,
+    }
+  }
+  return byReviewCode[code] ?? { title: byCode[code]?.title ?? 'That didn’t work', detail: unsent }
+}
+
+function describeChanges({ left_segment: left, consent_withdrawn: withdrawn, name_changed: renamed }: AudienceChanges): string {
+  const people = (n: number, one: string, many: string) => (n ? [`${n.toLocaleString('en-US')} ${n === 1 ? `customer ${one}` : `customers ${many}`}.`] : [])
+  return [
+    ...people(left, 'no longer matches the rules', 'no longer match the rules'),
+    ...people(withdrawn, 'withdrew consent', 'withdrew consent'),
+    ...people(renamed, 'has a different name now', 'have different names now'),
+  ].join(' ')
+}
+
+const reasons: Record<string, string> = {
+  consent_withdrawn: 'consent was withdrawn',
+  customer_deleted: 'the customer no longer exists',
+  purchased: 'the customer bought something',
+  cart_unavailable: 'the cart is empty or unknown',
+  provider_rejected: 'the provider refused the message',
+  retries_exhausted: 'the provider could not be reached or did not answer',
+  provider_unreachable: 'the provider did not confirm or deny it',
+}
+
+export const describeReason = (reason: string) => reasons[reason] ?? 'no reason was recorded'
