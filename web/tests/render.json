@@ -1,0 +1,16 @@
+[
+  {"case": "name", "name": "Ayşe", "sms": {"variant": "personalized", "length": 25, "text": "Merhaba Ayşe, %30 indirim"}, "email": {"variant": "personalized", "text": "Merhaba Ayşe,\n\n%30 indirim"}},
+  {"case": "no name", "name": null, "sms": {"variant": "neutral_missing_name", "length": 20, "text": "Merhaba, %30 indirim"}, "email": {"variant": "neutral_missing_name", "text": "Merhaba,\n\n%30 indirim"}},
+  {"case": "blank name with a no-break space", "name": " \u00a0\u2003", "sms": {"variant": "neutral_missing_name", "length": 20}, "email": {"variant": "neutral_missing_name"}},
+  {"case": "space around a name", "name": "\u00a0 Ali\u2003", "sms": {"variant": "personalized", "length": 24, "text": "Merhaba Ali, %30 indirim"}, "email": {"variant": "personalized"}},
+  {"case": "line break after a name", "name": "Ali\n", "sms": {"variant": "neutral_missing_name", "length": 20}, "email": {"variant": "neutral_missing_name"}},
+  {"case": "hidden control character", "name": "A\u0085li", "sms": {"variant": "neutral_missing_name", "length": 20}, "email": {"variant": "neutral_missing_name"}},
+  {"case": "byte order mark is not white space", "name": "\ufeffAli", "sms": {"variant": "personalized", "length": 25}, "email": {"variant": "personalized"}},
+  {"case": "literal name", "name": "$& {{first_name}} <b>", "sms": {"variant": "personalized", "length": 42, "text": "Merhaba $& {{first_name}} <b>, %30 indirim"}, "email": {"variant": "personalized"}},
+  {"case": "emoji counts as its code points", "name": "👩‍💻", "sms": {"variant": "personalized", "length": 24}, "email": {"variant": "personalized"}},
+  {"case": "SMS of exactly 160", "name": {"repeat": "ğ", "times": 139}, "sms": {"variant": "personalized", "length": 160}, "email": {"variant": "personalized"}},
+  {"case": "SMS of 161", "name": {"repeat": "ğ", "times": 140}, "sms": {"variant": "neutral_too_long", "length": 20, "text": "Merhaba, %30 indirim"}, "email": {"variant": "personalized"}},
+  {"case": "spaces around a body are sent and counted", "name": "Ali", "sms_body": "%30 indirim  ", "email_body": "\n%30 indirim ", "sms": {"variant": "personalized", "length": 26, "text": "Merhaba Ali, %30 indirim  "}, "email": {"variant": "personalized", "text": "Merhaba Ali,\n\n\n%30 indirim "}},
+  {"case": "email of exactly 5000", "name": "Ayşe", "email_body": {"repeat": "ş", "times": 4985}, "sms": {"variant": "personalized", "length": 25}, "email": {"variant": "personalized", "length": 5000}},
+  {"case": "email of 5001", "name": "Ayşe", "email_body": {"repeat": "ş", "times": 4986}, "sms": {"variant": "personalized", "length": 25}, "email": {"variant": "neutral_too_long", "length": 4996}}
+]

@@ -62,8 +62,8 @@ func newCampaign(t *testing.T, ctx context.Context, pool *pgxpool.Pool) string {
 	var id string
 	err := pool.QueryRow(ctx, `
 		WITH c AS (
-			INSERT INTO campaigns (brief, language, city, window_days, discount_basis_points, content_preferences, evaluated_at)
-			VALUES ('test', 'tr', 'Istanbul', 30, 3000, '{}', now()) RETURNING id
+			INSERT INTO campaigns (brief, language, city, window_days, discount_basis_points, content_preferences, evaluated_at, matched_customers)
+			VALUES ('test', 'tr', 'Istanbul', 30, 3000, '{}', now(), 4) RETURNING id
 		), r AS (
 			INSERT INTO campaign_recipients SELECT c.id, v.* FROM c, (VALUES
 				(1, 'Ayşe', true, true), (2, NULL, true, true), (3, '  ', false, true), (4, repeat('ğ', 200), true, false)) AS v
@@ -102,8 +102,10 @@ func generate(t *testing.T, ctx context.Context, base, id string) stream {
 		body, _ := io.ReadAll(res.Body)
 		t.Fatalf("got %d %s %s", res.StatusCode, res.Header.Get("Content-Type"), body)
 	}
-	return stream{res, bufio.NewScanner(res.Body)}
+	return newStream(res)
 }
+
+func newStream(res *http.Response) stream { return stream{res, bufio.NewScanner(res.Body)} }
 
 // next returns one event, or an empty one at the end of the stream.
 func (s stream) next() (e event) {
@@ -408,7 +410,7 @@ func TestMockContentEvaluation(t *testing.T) {
 			}
 			w := httptest.NewRecorder()
 			contentHandler(&content.Service{Model: model, DB: tx}).ServeHTTP(w, httptest.NewRequest("POST", "/campaigns/"+preview.CampaignID+"/content", nil))
-			_, last := stream{w.Result(), bufio.NewScanner(w.Body)}.rest(t)
+			_, last := newStream(w.Result()).rest(t)
 			if last.name != "complete" {
 				t.Fatalf("got %+v", last)
 			}

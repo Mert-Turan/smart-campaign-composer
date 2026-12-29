@@ -3,6 +3,7 @@ TEST_COMPOSE = docker compose -p smart-campaign-test -f compose.yaml -f compose.
 .PHONY: test
 # A test failure keeps its own exit code. A cleanup failure fails an otherwise passing run.
 test:
+	@cmp backend/internal/content/testdata/render.json web/tests/render.json # one set of rendering cases for Go and Vue
 	$(TEST_COMPOSE) down -v --remove-orphans
 	$(TEST_COMPOSE) build
 	@$(TEST_COMPOSE) run --rm test; status=$$?; \

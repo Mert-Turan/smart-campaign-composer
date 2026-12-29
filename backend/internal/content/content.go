@@ -157,31 +157,60 @@ type recipient struct {
 	SMS, Email bool
 }
 
+// Which version of a message a recipient gets, and why.
+const (
+	Personalized       = "personalized"
+	NeutralMissingName = "neutral_missing_name"
+	NeutralTooLong     = "neutral_too_long"
+)
+
+// Message is the final text for one recipient and channel.
+type Message struct {
+	Variant string
+	Body    string
+}
+
+// SMS renders the message for one stored name, nil if there is none. The web preview
+// mirrors this in render.ts. Both are tested with testdata/render.json.
+func (c Content) SMS(name *string) Message { return c.message(name, renderSMS, c.SMSBody, MaxSMS) }
+
+// Email renders the body. The subject is the same for everyone.
+func (c Content) Email(name *string) Message {
+	return c.message(name, renderEmail, c.EmailBody, maxEmailBody)
+}
+
+func (c Content) message(name *string, render func(greeting, body string) string, body string, limit int) Message {
+	neutral := render(c.NeutralGreeting, body)
+	// A name with line breaks or hidden characters is bad data. Treat it as missing.
+	if name == nil || strings.TrimSpace(*name) == "" || strings.ContainsFunc(*name, unicode.IsControl) {
+		return Message{NeutralMissingName, neutral}
+	}
+	named := render(personalize(c.Greeting, strings.TrimSpace(*name)), body)
+	if utf8.RuneCountInString(named) > limit {
+		return Message{NeutralTooLong, neutral}
+	}
+	return Message{Personalized, named}
+}
+
 // assign counts each person once per channel they consented to.
 func (c Content) assign(recipients []recipient) Assignments {
 	var a Assignments
+	count := func(t *Tally, m Message) {
+		switch m.Variant {
+		case Personalized:
+			t.Personalized++
+		case NeutralMissingName:
+			t.NeutralMissingName++
+		case NeutralTooLong:
+			t.NeutralTooLong++
+		}
+	}
 	for _, r := range recipients {
-		name := ""
-		// A name with line breaks or hidden characters is bad data. Treat it as missing.
-		if r.FirstName != nil && !strings.ContainsFunc(*r.FirstName, unicode.IsControl) {
-			name = strings.TrimSpace(*r.FirstName)
-		}
-		greeting := personalize(c.Greeting, name)
-		count := func(t *Tally, rendered string, limit int) {
-			switch {
-			case name == "":
-				t.NeutralMissingName++
-			case utf8.RuneCountInString(rendered) > limit:
-				t.NeutralTooLong++
-			default:
-				t.Personalized++
-			}
-		}
 		if r.SMS {
-			count(&a.SMS, renderSMS(greeting, c.SMSBody), MaxSMS)
+			count(&a.SMS, c.SMS(r.FirstName))
 		}
 		if r.Email {
-			count(&a.Email, renderEmail(greeting, c.EmailBody), maxEmailBody)
+			count(&a.Email, c.Email(r.FirstName))
 		}
 	}
 	return a

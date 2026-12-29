@@ -9,7 +9,6 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
-	"regexp"
 	"sync"
 	"time"
 
@@ -57,6 +56,7 @@ var (
 	errOutput     = &Error{Code: "invalid_model_output", Message: "The drafts did not pass validation."}
 	errStorage    = &Error{Code: "content_unavailable", Message: "The content could not be loaded or stored."}
 	errSuperseded = &Error{Code: "generation_superseded", Message: "A newer generation replaced this one."}
+	errApproved   = &Error{Code: "campaign_approved", Message: "This campaign is approved. Its content can no longer change."}
 	errChanged    = &Error{Code: "content_changed", Message: "Newer content was saved in the meantime."}
 )
 
@@ -64,6 +64,7 @@ var httpStatus = map[string]int{
 	"invalid_request":       http.StatusBadRequest,
 	"campaign_not_found":    http.StatusNotFound,
 	"content_changed":       http.StatusConflict,
+	"campaign_approved":     http.StatusConflict,
 	"generation_superseded": http.StatusConflict,
 	"invalid_content":       http.StatusUnprocessableEntity,
 	"content_unavailable":   http.StatusServiceUnavailable,
@@ -73,10 +74,8 @@ func writeError(w http.ResponseWriter, err *Error) {
 	service.WriteJSON(w, httpStatus[err.Code], map[string]*Error{"error": err})
 }
 
-var uuid = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
-
 func (s *Service) load(ctx context.Context, id string) (campaign, *Error) {
-	if !uuid.MatchString(id) {
+	if !service.IsUUID(id) {
 		return campaign{}, errNotFound
 	}
 	c, found, err := loadCampaign(ctx, s.DB, id)
@@ -137,7 +136,11 @@ func (s *Service) begin(parent context.Context, id string) (context.Context, fun
 // connection that closes without one was interrupted.
 func (s *Service) Generate(w http.ResponseWriter, r *http.Request) {
 	id := r.PathValue("id")
-	if _, problem := s.load(r.Context(), id); problem != nil {
+	c, problem := s.load(r.Context(), id)
+	if problem == nil && c.approved {
+		problem = errApproved
+	}
+	if problem != nil {
 		writeError(w, problem)
 		return
 	}
@@ -244,6 +247,9 @@ func (s *Service) store(ctx context.Context, id string, base int, source string,
 	}
 	// The same edit sent again after a lost response is not a conflict.
 	if !stored && (latest != base+1 || current != c) {
+		if found, problem := s.load(ctx, id); problem != nil || found.approved {
+			return nil, cmp.Or(problem, errApproved)
+		}
 		changed := *errChanged
 		changed.Revision = latest
 		return nil, &changed
