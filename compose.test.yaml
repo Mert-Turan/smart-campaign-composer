@@ -25,6 +25,9 @@ services:
   worker:
     environment: *test-database
 
+  mock-provider:
+    environment: *test-database
+
   web:
     ports: !override []
 

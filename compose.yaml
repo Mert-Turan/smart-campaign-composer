@@ -56,16 +56,24 @@ services:
   worker:
     <<: *backend
     command: ["worker"]
+    environment:
+      DATABASE_URL: postgres://campaign:campaign@postgres:5432/campaign
+      PROVIDER_URL: http://mock-provider:8080
+    stop_grace_period: 15s # open requests finish, the rest returns to the queue
     depends_on:
       migrate:
         condition: service_completed_successfully
+      mock-provider:
+        condition: service_healthy
     healthcheck: *healthcheck
 
+  # Uses only the "provider" schema. To the rest of the system it is an external HTTP service.
   mock-provider:
-    build:
-      context: ./backend
-      target: runtime
+    <<: *backend
     command: ["mockprovider"]
+    depends_on:
+      migrate:
+        condition: service_completed_successfully
     healthcheck: *healthcheck
 
   web:

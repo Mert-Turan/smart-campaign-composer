@@ -1,16 +1,17 @@
-// Command worker will dispatch deliveries. For now it only proves it can reach PostgreSQL.
+// Command worker sends approved deliveries to the provider.
 package main
 
 import (
 	"context"
-	"fmt"
+	"errors"
 	"log/slog"
 	"os"
 	"os/signal"
+	"sync"
 	"syscall"
-	"time"
 
 	"smartcampaign/internal/database"
+	"smartcampaign/internal/delivery"
 	"smartcampaign/internal/service"
 )
 
@@ -24,18 +25,21 @@ func main() {
 }
 
 func run(ctx context.Context) error {
+	providerURL := os.Getenv("PROVIDER_URL")
+	if providerURL == "" {
+		return errors.New("PROVIDER_URL is required")
+	}
 	pool, err := database.Open(ctx)
 	if err != nil {
 		return err
 	}
 	defer pool.Close()
 
-	pingCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
+	ctx, cancel := context.WithCancel(ctx)
+	var wg sync.WaitGroup
+	defer wg.Wait() // before the pool closes
 	defer cancel()
-	if err := pool.Ping(pingCtx); err != nil {
-		return fmt.Errorf("connect to database: %w", err)
-	}
-	slog.Info("worker connected to database, delivery processing not implemented")
+	wg.Go(func() { delivery.Worker{DB: pool, ProviderURL: providerURL}.Run(ctx) })
 
 	mux := service.NewMux()
 	mux.HandleFunc("GET /readyz", service.Readiness(pool.Ping))
