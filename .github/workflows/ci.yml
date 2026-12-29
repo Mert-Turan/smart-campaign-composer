@@ -1,0 +1,25 @@
+name: CI
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    env:
+      # Shows the frontend unit tests, which run while the web image builds.
+      BUILDKIT_PROGRESS: plain
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: docker version && docker compose version
+      # A new runner has no build cache, so every test really runs. No keys and no .env file.
+      # On failure, make prints the container logs and returns the test's exit code.
+      - run: make test
