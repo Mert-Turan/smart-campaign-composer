@@ -15,6 +15,7 @@ import (
 
 	"smartcampaign/internal/percent"
 	"smartcampaign/internal/service"
+	"smartcampaign/internal/strictjson"
 )
 
 // Model makes the first LLM call. Its output is untrusted JSON.
@@ -34,10 +35,12 @@ type Previewer struct {
 }
 
 type Preview struct {
-	Status    string    `json:"status"` // eligible, no_matches or no_consent
-	Targeting Targeting `json:"targeting"`
-	Offer     Offer     `json:"offer"`
-	Audience  Counts    `json:"audience"`
+	// CampaignID exists only for an eligible audience. Content generation needs it.
+	CampaignID string    `json:"campaign_id,omitempty"`
+	Status     string    `json:"status"` // eligible, no_matches or no_consent
+	Targeting  Targeting `json:"targeting"`
+	Offer      Offer     `json:"offer"`
+	Audience   Counts    `json:"audience"`
 	// ContentPreferences quotes tone and length wishes for the drafting call.
 	ContentPreferences []string `json:"content_preferences"`
 }
@@ -121,6 +124,11 @@ func (p Previewer) Preview(ctx context.Context, text string) (*Preview, error) {
 		preview.Status = "no_matches"
 	case counts.PlannedDeliveries == 0:
 		preview.Status = "no_consent"
+	default:
+		if preview.CampaignID, err = save(ctx, p.DB, text, result, at, recipients); err != nil {
+			slog.Error("saving the campaign failed", "error", err)
+			return nil, &Error{Code: codeDatabaseDown, Message: "The audience could not be calculated. Try again."}
+		}
 	}
 	return preview, nil
 }
@@ -154,7 +162,7 @@ func (p Previewer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 	body, err := io.ReadAll(http.MaxBytesReader(w, r.Body, 16<<10))
 	if err == nil {
-		err = decodeStrict(body, &request)
+		err = strictjson.Decode(body, &request)
 	}
 	if err != nil {
 		status := http.StatusBadRequest

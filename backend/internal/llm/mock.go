@@ -7,6 +7,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 
 	"smartcampaign/internal/brief"
 )
@@ -14,7 +15,9 @@ import (
 // Mock recognizes the brief patterns documented in README.md. It has a closed
 // vocabulary: any word it does not know causes a rejection, so a condition it
 // cannot express is never silently dropped.
-type Mock struct{}
+type Mock struct {
+	Delay time.Duration // between content chunks
+}
 
 const number = `[-−–\d.,]+`
 

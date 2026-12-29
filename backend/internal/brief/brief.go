@@ -138,3 +138,15 @@ func addUnique[T comparable](list []T, v T) []T {
 	}
 	return append(list, v)
 }
+
+var turkishWord = regexp.MustCompile(`^(sepet|musteri|kullanici|indirim|gonder|alisveris)`)
+
+// Language returns "tr" or "en", the language the campaign copy is written in.
+func Language(text string) string {
+	for _, token := range Tokens(text) {
+		if turkishWord.MatchString(token.Fold) {
+			return "tr"
+		}
+	}
+	return "en"
+}

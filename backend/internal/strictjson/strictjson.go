@@ -1,4 +1,5 @@
-package segment
+// Package strictjson decodes untrusted JSON against a fixed contract.
+package strictjson
 
 import (
 	"bytes"
@@ -10,9 +11,9 @@ import (
 	"unicode/utf8"
 )
 
-// decodeStrict decodes one JSON value without unknown fields, duplicate keys or
+// Decode decodes one JSON value without unknown fields, duplicate keys or
 // nulls. No field in our contracts is nullable.
-func decodeStrict(raw []byte, v any) error {
+func Decode(raw []byte, v any) error {
 	if !utf8.Valid(raw) {
 		return errors.New("invalid UTF-8")
 	}

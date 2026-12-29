@@ -13,6 +13,7 @@ import (
 
 	"smartcampaign/internal/brief"
 	"smartcampaign/internal/percent"
+	"smartcampaign/internal/strictjson"
 )
 
 const (
@@ -88,7 +89,7 @@ func parse(raw []byte) (*interpretation, *rejection, error) {
 		return nil, nil, errors.New("output is too large")
 	}
 	var out output
-	if err := decodeStrict(raw, &out); err != nil {
+	if err := strictjson.Decode(raw, &out); err != nil {
 		return nil, nil, err
 	}
 	if r := out.Rejection; r != nil {
