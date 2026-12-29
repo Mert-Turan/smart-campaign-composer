@@ -10,6 +10,7 @@ import (
 	"syscall"
 	"time"
 
+	"smartcampaign/internal/campaign"
 	"smartcampaign/internal/content"
 	"smartcampaign/internal/database"
 	"smartcampaign/internal/llm"
@@ -47,5 +48,7 @@ func run(ctx context.Context) error {
 	contents := &content.Service{Model: model, DB: pool}
 	mux.HandleFunc("POST /campaigns/{id}/content", contents.Generate)
 	mux.HandleFunc("POST /campaigns/{id}/revisions", contents.Save)
+	campaigns := &campaign.Service{DB: pool, Now: time.Now, Closing: ctx.Done()}
+	campaigns.Register(mux)
 	return service.Serve(ctx, ":8080", mux)
 }

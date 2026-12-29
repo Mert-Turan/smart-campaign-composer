@@ -7,6 +7,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"regexp"
 	"time"
 )
 
@@ -52,6 +53,11 @@ func Serve(ctx context.Context, addr string, handler http.Handler) error {
 	}
 	return nil
 }
+
+var uuid = regexp.MustCompile(`^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
+
+// IsUUID accepts the lower case form PostgreSQL prints.
+func IsUUID(s string) bool { return uuid.MatchString(s) }
 
 // WriteJSON sends an uncached JSON response.
 func WriteJSON(w http.ResponseWriter, status int, body any) {
