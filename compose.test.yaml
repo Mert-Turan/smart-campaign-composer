@@ -18,7 +18,9 @@ services:
     environment: *test-database
 
   api:
-    environment: *test-database
+    environment:
+      <<: *test-database
+      MOCK_STREAM_DELAY: 15ms
 
   worker:
     environment: *test-database
