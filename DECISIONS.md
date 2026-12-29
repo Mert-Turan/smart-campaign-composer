@@ -55,6 +55,14 @@ Edits invalidate the preview. At approval recheck current audience membership, n
 
 **Result, personalization** — One greeting with `{{first_name}}` and one without serve both channels. Only the neutral version can block a draft, because every name that does not fit falls back to it. 4,999 named and one neutral SMS pass as a unit test. The counts come from the recipient snapshot and respect consent per channel. The browser renders a live preview with an example name, never a customer's.
 
+**Name token** — A marketer replaced `{{first_name}}` with a real name, and the backend refused it. The editor now shows the name as a fixed token between two ordinary text fields and puts the placeholder back itself, so the contract is unchanged and the mistake is impossible. A rich text editor would add a dependency for one token. An on/off switch was considered and left out: it would add a third kind of draft to validate and approve, and the greeting without a name already covers people without one.
+
+**Same text everywhere** — The preview trimmed text the backend sends, and ignored the email limit. Nothing is trimmed now, and `render.ts` and `Content.SMS` / `Content.Email` run the same 14 cases from `render.json`. `make test` fails if the two copies of that file differ. Approval stores the backend's text.
+
+**Snapshot** — The audience query now reads names together with consent and cart in one statement, and the snapshot is written from those rows. Before, names were read a second time, so a deletion or rename in between made the stored audience differ from the counted one. One statement needs no stronger isolation level.
+
+**Freshness at approval** — Every reviewed person is compared with current data: city, window, cart, purchases, consent on the reviewed channels and name. Any difference refuses the approval with counts per kind, and the marketer refreshes and reviews again. The window stays anchored at the preview's T. A purchase after T disqualifies even if the cart was refilled. People and channels that became eligible are ignored: they were not reviewed, so they get nothing, and in a live shop they would block every approval. A refresh replaces the snapshot and increases `audience_version`, which approval must name. A new campaign per refresh was rejected, because the old one could then be approved as well.
+
 **Offer in copy** — Every percentage must equal the validated one, and both bodies must state it. A dash between spaces counts as punctuation here, unlike in a brief. Amounts of money, "up to" and percentages in words are refused. A short list again: it reduces risk and does not replace the review.
 
 **Time** — The API reads the real UTC clock once per preview. Seed times are relative to first insertion, and tests pass a fixed T. A configurable API clock would keep old demo data matching but could hide real time from consent and purchase checks later. A kept demo database therefore ages out of the window.
@@ -67,6 +75,14 @@ Claim due work with FOR UPDATE SKIP LOCKED and a short transaction. Store an exp
 
 **Check** — Race two approvals and workers. Kill one after acceptance, restart the provider, reclaim the lease and attempt a stale completion. Expect one durable provider acceptance per key.
 
+**Result, state** — A campaign has an approval or not. Everything after that is counted from its deliveries, so a stored status cannot contradict them.
+
+**Result, approval** — One transaction locks the campaign row, then reads. It checks the revision, the audience version, the content and the snapshot, inserts every delivery with its final text and sets the approval. Every revision is written by a statement that takes the same lock and requires `approved_at IS NULL`. So whoever comes second sees the first: a waiting edit or late generation is refused, and a waiting approval finds the newer revision and is refused. Twelve concurrent approvals create one set of jobs. An error in the middle leaves a draft. Customers are not locked: a change after the comparison is caught by the worker.
+
+**Result, unseen revisions** — Cancelling cannot recall a draft the server is already storing. The page therefore reads the campaign after a cancellation, a lost connection or a 409 and shows an unseen revision as a decision: use it, or keep your own text and save over it deliberately. That read can still be too early. This is harmless, because saving and approving name the revision they are based on and the backend refuses an old one.
+
+**Result, queue** — A claim sets a new token and moves `available_at` 30 seconds ahead. That one column is both lease end and retry time, so one partial index serves the queue and abandoned work needs no cleanup job. Results are recorded only with the current token. A result that arrives after expiry but before another claim is kept, because it is still true. In a manual run with 2,400 deliveries, killing one of two workers and the provider left one acceptance per delivery.
+
 ## D5 · Pace dispatch in PostgreSQL and verify rolling windows · R09, R11
 
 The ceiling is 100 attempts per channel in every half-open second [t, t + 1s), across campaigns, workers and retries. Start at approximately 90 attempts/s per channel, using a minimum gap of 11,112 microseconds between grants. This sacrifices peak throughput for spacing. It is a tuning choice, not a hard arrival guarantee.
@@ -78,6 +94,8 @@ A sliding-window log permits bursts and requires atomic count-and-insert plus cl
 **Check** — Record grant, HTTP start and provider receipt times separately. With two workers, multiple campaigns, both channels and retries, pause a worker after its grant and inject network jitter. Sort each channel's timestamps independently per measurement point. Any 101 consecutive events spanning less than one second violate that window. Report the peak, throughput and lock waits. Treat any overshoot as a failed test. Revisit dispatch coordination or reduce the target and rerun before claiming compliance. A passing run is evidence for that workload only.
 
 [PostgreSQL row locking](https://www.postgresql.org/docs/current/sql-select.html#SQL-FOR-UPDATE-SHARE) · [PostgreSQL time functions](https://www.postgresql.org/docs/current/functions-datetime.html#FUNCTIONS-DATETIME-CURRENT)
+
+**Result** — Implemented as described. A permit older than 100 ms is discarded, and at most four requests per channel are open in each worker, which bounds a bunch after a pause. With two workers and 252 messages per channel, `make test` measures dispatch and arrival separately. The highest count in any second was between 71 and 80 in several runs. The spacing is 11.1 ms plus the time to take the lock, so throughput stays below the 90 per second target. Not tested yet: a worker paused between permit and request, network jitter, more than two workers and retries under load.
 
 ## D6 · Resolve uncertain outcomes by delivery key · R08–R12
 
@@ -93,3 +111,11 @@ Persist a stable key and immutable payload per logical delivery. The mock provid
 A missing key during an in-flight request does not establish rejection. Without provider-side deduplication, retrying an ambiguous attempt can duplicate a message. Without lookup, the final state may remain unknown. Include unknown in dashboard totals and metrics without personal labels.
 
 **Check** — Accept and drop the response, then revoke consent before retry. Expect no additional send, an accepted result if lookup confirms it, and unknown if lookup is inconclusive. Also verify a worker crash, a permanent rejection and both Retry-After formats.
+
+**Result** — The delivery ID is the key. Just before a request, one statement checks the lease, permit, consent and cart, and marks the delivery as uncertain. Only a definite answer clears the mark. A worker that finds it, after a timeout or a crash, first asks the provider by key. If the message was accepted, that is recorded, even if consent was withdrawn since. If not, the same request may be sent again only when the customer still qualifies. Otherwise the lookup repeats for two minutes and the result becomes unknown. The provider stores the acceptance under a primary key before it answers, so even a wrong decision here could not produce a second acceptance.
+
+**Go repeats requests** — `net/http` resends a POST by itself after a broken connection if it carries an `Idempotency-Key`. That attempt would skip the consent check and the rate limit, so the client makes the body non-repeatable. A test counts the requests.
+
+**The provider's data** — It lives in its own schema of the same PostgreSQL server, which saves a second database in the demo. Nothing but convention stops the worker from reading it. A real provider would be out of reach.
+
+**Final check** — Consent is read in the statement that marks the attempt. A withdrawal committed later, typically within a few milliseconds before the provider receives the request, comes too late.

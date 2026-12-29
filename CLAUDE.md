@@ -1,6 +1,6 @@
 # Smart Campaign Composer | Working instructions
 
-The Compose stack, migrations, six seed fixtures, health endpoints and the Audience and Content steps of the campaign composer, with a mock model, run. A CI workflow exists. Approval, delivery and live Claude calls do not exist yet. Reading this file does not start implementation.
+The Compose stack, migrations, six seed fixtures, health endpoints and the whole flow from brief to delivery status run with a mock model and a mock provider. CI runs `make test`. Failure simulation, `Retry-After`, metrics and live Claude calls do not exist yet. Reading this file does not start implementation.
 
 ## Before changing anything
 
@@ -18,6 +18,7 @@ The Compose stack, migrations, six seed fixtures, health endpoints and the Audie
 | Check readiness | `curl -i http://localhost:8088/api/readyz` | Available. 200 when the database answers, otherwise 503. |
 | Preview an audience | `POST /api/audience/preview` with `{"brief":"..."}` | Available, mock model only. Example and supported briefs in [README.md](README.md). |
 | Draft content | `curl -N -X POST http://localhost:8088/api/campaigns/{campaign_id}/content` | Available, mock model only. Edits go to `/revisions`. Contract in [README.md](README.md). |
+| Review and approve | `GET /api/campaigns/{id}`, `POST .../approval`, `POST .../audience`, `GET .../events` | Available. Contract and a consent withdrawal walkthrough in [README.md](README.md). |
 | Force frontend tests | `docker build --no-cache-filter=build ./web` | Available. `make test` may reuse a cached run for unchanged files. |
 | Run suite | `make test` | Available. Building the web image runs the frontend unit tests in `web/tests/`. Then runs `go vet`, unit, PostgreSQL, mock evaluation and smoke tests in the isolated `smart-campaign-test` project. No browser test yet. Force mock mode once a live adapter exists. |
 
@@ -28,7 +29,11 @@ Update this table as commands become runnable. The direct Compose equivalent is 
 - Layout: `backend/cmd/` holds one main per process (`api`, `worker`, `migrate`, `mockprovider`), `backend/internal/` shared code, `backend/smoke/` stack tests, `web/` the Vue app. Add schema changes as new numbered files in `backend/internal/database/migrations/`. Never edit an applied one.
 - `internal/brief` reads explicit facts from text, `internal/percent` holds exact discounts in basis points (JSON carries the percentage), `internal/llm` holds model adapters, `internal/segment` owns the contract, validation, audience query and endpoint. Adapters return raw JSON and never bypass `segment`.
 - `internal/content` owns drafts: contract, validation, name assignment, revisions, SSE and edits. Model output and edits go through the same `Check`. Content requests identify a stored campaign and never carry targeting, counts or an offer. Only validated content is stored, always as a new revision, never as an update. The model gets `content.Input` only: no customers and no raw brief.
-- Read event streams with `fetch`, not `EventSource`. `useContentDraft` keeps streamed text apart from the marketer's draft. `lib/render.ts` mirrors the rendering in `internal/content` for the live preview: change both together.
+- `internal/campaign` owns review, approval, audience refresh and progress. `internal/delivery` owns the queue, the rate limit and the worker. `internal/provider` is the mock company: nothing else may touch its `provider` schema, except tests.
+- Every write to a draft campaign takes the campaign's row lock and checks `approved_at IS NULL`. Approval reads only after it has the lock. Never render or change a delivery's text after approval. Campaign state is derived in `loadProgress`: do not store it.
+- `queue.begin` is the only way to a send request. It checks lease, permit, consent and cart and marks the attempt as uncertain in one statement. Resolve an uncertain delivery with a lookup before anything else, and never label it skipped or failed without a definite answer. Keep `GetBody` nil in the provider client.
+- Delivery tests use their own database (`newShop`), because the stack's worker claims everything in `campaign_test`. Hold a channel back with `channel_pacing.next_at` instead of sleeping.
+- Read draft streams with `fetch`, not `EventSource`, which would reconnect and start another generation. Progress is a GET whose events are complete, so there `EventSource` is right. `useContentDraft` keeps streamed text apart from the marketer's draft and offers unseen stored revisions as `newer`. Never move to a revision the marketer has not seen. `lib/render.ts` mirrors the rendering in `internal/content` for the live preview: change both together, with both copies of `render.json`.
 - In `web/src`, `lib/` holds logic without markup, `components/` the views and `styles.css` the design tokens. `lib/audienceApi.ts` validates every response before the page uses it: update it with the Go contract. It checks only that the displayed values agree with each other, never who qualifies. `lib/failureText.ts` shows backend messages only for the three 422 codes. `useAudiencePreview` drops the result, the error and the request in flight whenever the brief changes. Never show a preview any other way. No `v-html`, hardcoded counts or remote assets.
 - Animate only transforms and opacity. `lib/morph.ts` moves the card background, not the card.
 - The API uses the real UTC clock. Seed times are relative to first insertion. Tests pass T = 2026-12-28 09:00 UTC explicitly inside a rolled-back transaction (`withFixtures`). Never add a clock override to the API. Seeding inserts missing rows only and must not overwrite existing state.

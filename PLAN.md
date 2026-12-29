@@ -1,6 +1,6 @@
 # Smart Campaign Composer | Delivery plan
 
-**Status: day 2. Audience preview and editable, validated drafts work in the browser with the mock model. A CI workflow is written but has not run on GitHub yet. Open from day 1: approval, delivery jobs and live progress.** Reading this file does not authorize work. For the preparation session, follow only the explicit setup prompt and stop. Later, work on one requested outcome at a time. No automatic commits, pushes or deployments.
+**Status: day 2. The flow from brief to delivery status works in the browser with the mock model and provider, including approval, consent rechecks, recovery without duplicates and shared pacing. Open from day 2: several thousand seeded customers. Open for day 3: simulated provider failures and delays, 429 with `Retry-After`, jitter, metrics, and rate tests with a paused worker and retries.** Reading this file does not authorize work. For the preparation session, follow only the explicit setup prompt and stop. Later, work on one requested outcome at a time. No automatic commits, pushes or deployments.
 
 ## What the demo must prove
 
