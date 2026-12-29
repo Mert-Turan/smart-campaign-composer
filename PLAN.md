@@ -1,6 +1,6 @@
 # Smart Campaign Composer | Delivery plan
 
-**Status: day 1 in progress. The infrastructure foundation and the backend audience preview exist.** Reading this file does not authorize work. For the preparation session, follow only the explicit setup prompt and stop. Later, work on one requested outcome at a time. No automatic commits, pushes or deployments.
+**Status: day 2. Audience preview and editable, validated drafts work in the browser with the mock model. A CI workflow is written but has not run on GitHub yet. Open from day 1: approval, delivery jobs and live progress.** Reading this file does not authorize work. For the preparation session, follow only the explicit setup prompt and stop. Later, work on one requested outcome at a time. No automatic commits, pushes or deployments.
 
 ## What the demo must prove
 

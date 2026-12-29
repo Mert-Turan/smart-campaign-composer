@@ -1,6 +1,6 @@
 # Smart Campaign Composer | Working instructions
 
-The Compose stack, migrations, six seed fixtures, health endpoints, a readiness page and a backend audience preview with a mock model run. Draft generation, campaign persistence, approval, delivery, live Claude calls and CI do not exist yet. Reading this file does not start implementation.
+The Compose stack, migrations, six seed fixtures, health endpoints and the Audience and Content steps of the campaign composer, with a mock model, run. A CI workflow exists. Approval, delivery and live Claude calls do not exist yet. Reading this file does not start implementation.
 
 ## Before changing anything
 
@@ -17,7 +17,9 @@ The Compose stack, migrations, six seed fixtures, health endpoints, a readiness 
 | Start stack | `docker compose up --build` | Available. Web on http://localhost:8088, override with `WEB_PORT`. Without `--build`, source changes are not picked up. |
 | Check readiness | `curl -i http://localhost:8088/api/readyz` | Available. 200 when the database answers, otherwise 503. |
 | Preview an audience | `POST /api/audience/preview` with `{"brief":"..."}` | Available, mock model only. Example and supported briefs in [README.md](README.md). |
-| Run suite | `make test` | Available. Runs `go vet`, unit, PostgreSQL, mock evaluation and smoke tests in the isolated `smart-campaign-test` project. No browser test yet. Force mock mode once a live adapter exists. |
+| Draft content | `curl -N -X POST http://localhost:8088/api/campaigns/{campaign_id}/content` | Available, mock model only. Edits go to `/revisions`. Contract in [README.md](README.md). |
+| Force frontend tests | `docker build --no-cache-filter=build ./web` | Available. `make test` may reuse a cached run for unchanged files. |
+| Run suite | `make test` | Available. Building the web image runs the frontend unit tests in `web/tests/`. Then runs `go vet`, unit, PostgreSQL, mock evaluation and smoke tests in the isolated `smart-campaign-test` project. No browser test yet. Force mock mode once a live adapter exists. |
 
 Update this table as commands become runnable. The direct Compose equivalent is in [README.md](README.md). Never invent passing results. Report what was run, actual outcomes, outstanding risks and how the developer can reproduce the check. Keep personal review separate from automated checks.
 
@@ -25,6 +27,10 @@ Update this table as commands become runnable. The direct Compose equivalent is 
 
 - Layout: `backend/cmd/` holds one main per process (`api`, `worker`, `migrate`, `mockprovider`), `backend/internal/` shared code, `backend/smoke/` stack tests, `web/` the Vue app. Add schema changes as new numbered files in `backend/internal/database/migrations/`. Never edit an applied one.
 - `internal/brief` reads explicit facts from text, `internal/percent` holds exact discounts in basis points (JSON carries the percentage), `internal/llm` holds model adapters, `internal/segment` owns the contract, validation, audience query and endpoint. Adapters return raw JSON and never bypass `segment`.
+- `internal/content` owns drafts: contract, validation, name assignment, revisions, SSE and edits. Model output and edits go through the same `Check`. Content requests identify a stored campaign and never carry targeting, counts or an offer. Only validated content is stored, always as a new revision, never as an update. The model gets `content.Input` only: no customers and no raw brief.
+- Read event streams with `fetch`, not `EventSource`. `useContentDraft` keeps streamed text apart from the marketer's draft. `lib/render.ts` mirrors the rendering in `internal/content` for the live preview: change both together.
+- In `web/src`, `lib/` holds logic without markup, `components/` the views and `styles.css` the design tokens. `lib/audienceApi.ts` validates every response before the page uses it: update it with the Go contract. It checks only that the displayed values agree with each other, never who qualifies. `lib/failureText.ts` shows backend messages only for the three 422 codes. `useAudiencePreview` drops the result, the error and the request in flight whenever the brief changes. Never show a preview any other way. No `v-html`, hardcoded counts or remote assets.
+- Animate only transforms and opacity. `lib/morph.ts` moves the card background, not the card.
 - The API uses the real UTC clock. Seed times are relative to first insertion. Tests pass T = 2026-12-28 09:00 UTC explicitly inside a rolled-back transaction (`withFixtures`). Never add a clock override to the API. Seeding inserts missing rows only and must not overwrite existing state.
 - `segment/semantics.go` and `segment/channels.go` hold a few critical contradiction checks for any model. Keep them short and do not copy the mock's grammar into them. Add a stub-model test for each new check.
 - Never let the mock ignore an unknown word, and never add adjectives to its filler words. Tone words count only when tied to the message. Add new wording to `mock.go`, `briefs.json` and the README together.
