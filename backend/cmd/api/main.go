@@ -3,12 +3,14 @@ package main
 
 import (
 	"context"
+	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
 	"syscall"
 	"time"
 
+	"smartcampaign/internal/content"
 	"smartcampaign/internal/database"
 	"smartcampaign/internal/llm"
 	"smartcampaign/internal/segment"
@@ -25,6 +27,13 @@ func main() {
 }
 
 func run(ctx context.Context) error {
+	delay := 30 * time.Millisecond
+	if s := os.Getenv("MOCK_STREAM_DELAY"); s != "" {
+		var err error
+		if delay, err = time.ParseDuration(s); err != nil {
+			return fmt.Errorf("MOCK_STREAM_DELAY: %w", err)
+		}
+	}
 	pool, err := database.Open(ctx)
 	if err != nil {
 		return err
@@ -33,6 +42,10 @@ func run(ctx context.Context) error {
 
 	mux := service.NewMux()
 	mux.HandleFunc("GET /readyz", service.Readiness(pool.Ping))
-	mux.Handle("/audience/preview", segment.Previewer{Model: llm.Mock{}, DB: pool, Now: time.Now})
+	model := llm.Mock{Delay: delay}
+	mux.Handle("/audience/preview", segment.Previewer{Model: model, DB: pool, Now: time.Now})
+	contents := &content.Service{Model: model, DB: pool}
+	mux.HandleFunc("POST /campaigns/{id}/content", contents.Generate)
+	mux.HandleFunc("POST /campaigns/{id}/revisions", contents.Save)
 	return service.Serve(ctx, ":8080", mux)
 }

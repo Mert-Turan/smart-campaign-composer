@@ -45,6 +45,9 @@ services:
   api:
     <<: *backend
     command: ["api"]
+    environment:
+      DATABASE_URL: postgres://campaign:campaign@postgres:5432/campaign
+      MOCK_STREAM_DELAY: ${MOCK_STREAM_DELAY:-30ms} # pause between mock draft chunks
     depends_on:
       migrate:
         condition: service_completed_successfully
