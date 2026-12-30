@@ -22,6 +22,7 @@ services:
     environment:
       <<: *test-database
       MOCK_STREAM_DELAY: 15ms
+      ANTHROPIC_API_KEY: "" # tests never call the live API, even if the host has a key
 
   worker:
     environment: *test-database

@@ -23,6 +23,7 @@ func TestServicesRespond(t *testing.T) {
 		{"web page", "http://web/", `<div id="app">`},
 		{"api health through web", "http://web/api/healthz", `"status":"ok"`},
 		{"api readiness through web", "http://web/api/readyz", `"database":"ok"`},
+		{"model mode through web", "http://web/api/mode", `"model":"mock"`},
 		{"worker readiness", "http://worker:8080/readyz", `"database":"ok"`},
 		{"mock provider health", "http://mock-provider:8080/healthz", `"status":"ok"`},
 	} {

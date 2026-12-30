@@ -48,6 +48,10 @@ services:
     environment:
       DATABASE_URL: postgres://campaign:campaign@postgres:5432/campaign
       MOCK_STREAM_DELAY: ${MOCK_STREAM_DELAY:-30ms} # pause between mock draft chunks
+      # Empty means the mock. With a key, briefs are sent to the Claude API.
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-}
+      ANTHROPIC_BASE_URL: ${ANTHROPIC_BASE_URL:-}
     depends_on:
       migrate:
         condition: service_completed_successfully

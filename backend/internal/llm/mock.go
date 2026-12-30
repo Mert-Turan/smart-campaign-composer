@@ -1,4 +1,4 @@
-// Package llm holds the model adapters. Only the deterministic mock exists today.
+// Package llm holds the model adapters: Claude and a deterministic mock that needs no key.
 package llm
 
 import (

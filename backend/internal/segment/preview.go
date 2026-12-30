@@ -186,7 +186,7 @@ func (p Previewer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 15*time.Second)
+	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second) // mostly for a live model
 	defer cancel()
 	preview, err := p.Preview(ctx, request.Brief)
 	if err != nil {
