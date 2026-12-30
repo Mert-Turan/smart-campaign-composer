@@ -17,7 +17,9 @@ import (
 
 const (
 	pollInterval = 500 * time.Millisecond
-	keepAlive    = 15 * time.Second // below nginx's 60 second read timeout
+	// heartbeat is an event the page can see. Without one for a while it knows that its
+	// counts may be old, also if the connection only looks open.
+	heartbeat = 5 * time.Second
 )
 
 var httpStatus = map[string]int{
@@ -145,8 +147,8 @@ func (s *Service) events(w http.ResponseWriter, r *http.Request) {
 				return
 			}
 			last, sent = body, time.Now()
-		} else if time.Since(sent) > keepAlive {
-			if !send(": still here\n\n") {
+		} else if time.Since(sent) >= heartbeat {
+			if !send("event: ping\ndata: {}\n\n") {
 				return
 			}
 			sent = time.Now()

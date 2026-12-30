@@ -22,6 +22,9 @@ type Tally struct {
 	Skipped  int `json:"skipped"`
 	Failed   int `json:"failed"`
 	Unknown  int `json:"unknown"`
+	// Paused says that nothing is sent right now because the provider asked for a break
+	// or does not answer. It is false once nothing is pending.
+	Paused bool `json:"paused"`
 }
 
 type Outcome struct {
@@ -36,8 +39,9 @@ type querier interface {
 
 func loadProgress(ctx context.Context, db querier, id string) (*Progress, error) {
 	rows, err := db.Query(ctx, `
-		SELECT channel, status, coalesce(reason, ''), count(*), bool_or(attempts > 0)
-		FROM deliveries WHERE campaign_id = $1::uuid
+		SELECT channel, status, coalesce(reason, ''), count(*), bool_or(attempts > 0),
+			coalesce(status = 'pending' AND (SELECT paused_until > now() FROM channel_pacing c WHERE c.channel = d.channel), false)
+		FROM deliveries d WHERE campaign_id = $1::uuid
 		GROUP BY 1, 2, 3 ORDER BY 2, 3, 1`, id)
 	if err != nil {
 		return nil, err
@@ -46,8 +50,8 @@ func loadProgress(ctx context.Context, db querier, id string) (*Progress, error)
 	started := false
 	var channel string
 	var o Outcome
-	var attempted bool
-	_, err = pgx.ForEachRow(rows, []any{&channel, &o.Status, &o.Reason, &o.Count, &attempted}, func() error {
+	var attempted, paused bool
+	_, err = pgx.ForEachRow(rows, []any{&channel, &o.Status, &o.Reason, &o.Count, &attempted, &paused}, func() error {
 		started = started || attempted || o.Status != "pending"
 		tally := &p.SMS
 		if channel == "email" {
@@ -57,6 +61,7 @@ func loadProgress(ctx context.Context, db querier, id string) (*Progress, error)
 		switch o.Status {
 		case "pending":
 			tally.Pending += o.Count
+			tally.Paused = paused
 			return nil // a pending row's reason is not a result
 		case "accepted":
 			tally.Accepted += o.Count

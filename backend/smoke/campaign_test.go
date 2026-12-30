@@ -538,12 +538,16 @@ func TestStackDeliversAnApprovedCampaign(t *testing.T) {
 	defer res.Body.Close()
 	events := newStream(res)
 	var p campaign.Progress
+	pings := 0
 	next := func() bool {
-		e := events.next()
-		if e.name == "" {
+		switch e := events.next(); e.name {
+		case "":
 			return false
+		case "ping": // the page notices a dead connection when these stay away
+			pings++
+		default:
+			p = decode[campaign.Progress](t, e.data)
 		}
-		p = decode[campaign.Progress](t, e.data)
 		return true
 	}
 	for p.Email.Accepted < 2 {
@@ -551,8 +555,10 @@ func TestStackDeliversAnApprovedCampaign(t *testing.T) {
 			t.Fatalf("the stream ended early: %+v", p)
 		}
 	}
-	if p.State != "sending" || p.SMS.Pending != 2 {
-		t.Errorf("with SMS held back: %+v", p)
+	for pings == 0 && next() {
+	}
+	if p.State != "sending" || p.SMS.Pending != 2 || !p.SMS.Paused || p.Email.Paused || pings != 1 {
+		t.Errorf("with SMS held back: %+v, %d pings", p, pings)
 	}
 	s.exec("UPDATE channel_pacing SET paused_until = now() WHERE channel = 'sms'")
 	for next() {
