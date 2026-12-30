@@ -30,7 +30,14 @@ func run(ctx context.Context) error {
 	}
 	defer pool.Close()
 	mux := service.NewMux()
-	mux.Handle("/messages", provider.Handler(pool))
-	mux.Handle("/messages/", provider.Handler(pool))
+	var simulation *provider.Simulation
+	if os.Getenv("PROVIDER_SIMULATION") == "on" {
+		slog.Warn("failure simulation is on, rules are accepted at POST /simulation")
+		simulation = &provider.Simulation{}
+		mux.Handle("POST /simulation", simulation)
+	}
+	handler := provider.Handler(pool, simulation)
+	mux.Handle("/messages", handler)
+	mux.Handle("/messages/", handler)
 	return service.Serve(ctx, ":8080", mux)
 }

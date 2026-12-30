@@ -26,7 +26,9 @@ services:
     environment: *test-database
 
   mock-provider:
-    environment: *test-database
+    environment:
+      <<: *test-database
+      PROVIDER_SIMULATION: ""
 
   web:
     ports: !override []

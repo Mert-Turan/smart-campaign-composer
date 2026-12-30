@@ -53,6 +53,13 @@ type customer struct {
 	PurchasedAt *time.Time
 }
 
+// TestSimulationIsOffByDefault protects a normal start from demonstration rules.
+func TestSimulationIsOffByDefault(t *testing.T) {
+	if status, body := call(t, "POST", "http://mock-provider:8080/simulation", `[{"on":"send","status":500}]`); status != http.StatusNotFound {
+		t.Errorf("got %d %s", status, body)
+	}
+}
+
 func TestSeedMatchesFixtures(t *testing.T) {
 	ctx, tx := withFixtures(t)
 	rows, err := tx.Query(ctx, `SELECT id, first_name, city, sms_consent, email_consent,

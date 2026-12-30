@@ -20,7 +20,7 @@ import (
 // provide starts a provider on the shop's database. The hook sees every send request
 // first and can lose the response.
 func (s *shop) provide(hook func(w http.ResponseWriter, r *http.Request, accept func(http.ResponseWriter))) string {
-	real := provider.Handler(s.pool)
+	real := provider.Handler(s.pool, nil)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if hook != nil && r.Method == http.MethodPost {
 			hook(w, r, func(w http.ResponseWriter) { real.ServeHTTP(w, r) })

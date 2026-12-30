@@ -71,6 +71,9 @@ services:
   mock-provider:
     <<: *backend
     command: ["mockprovider"]
+    environment:
+      DATABASE_URL: postgres://campaign:campaign@postgres:5432/campaign
+      PROVIDER_SIMULATION: ${PROVIDER_SIMULATION:-} # "on" accepts failure rules, see README.md
     depends_on:
       migrate:
         condition: service_completed_successfully
