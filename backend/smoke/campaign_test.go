@@ -282,6 +282,43 @@ func TestChangedAudienceNeedsANewReview(t *testing.T) {
 	})
 }
 
+// TestTimeAloneNeedsANewReviewOnlyLater approves on both sides of segment.CountFor.
+func TestTimeAloneNeedsANewReviewOnlyLater(t *testing.T) {
+	for name, tc := range map[string]struct {
+		change string
+		after  time.Duration
+		want   int
+	}{
+		"out of the window, recently counted": {"", segment.CountFor, 200},
+		"out of the window, counted earlier":  {"", segment.CountFor + time.Microsecond, 409},
+		"still in the window much later":      {"UPDATE customers SET last_cart_addition_at = now()", 48 * time.Hour, 200},
+		"a purchase never waits":              {"UPDATE customers SET last_purchase_at = now() WHERE id = 1", 0, 409},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := newShop(t)
+			id := s.draft()
+			// Everybody's cart addition leaves the 30 days one minute after the count.
+			s.exec("UPDATE customers SET last_purchase_at = NULL, last_cart_addition_at = evaluated_at - interval '720 hours' + interval '1 minute' FROM campaigns")
+			if tc.change != "" {
+				s.exec(tc.change)
+			}
+			var counted time.Time
+			if err := s.pool.QueryRow(s.ctx, "SELECT evaluated_at FROM campaigns").Scan(&counted); err != nil {
+				t.Fatal(err)
+			}
+			mux := http.NewServeMux()
+			(&campaign.Service{DB: s.pool, Now: func() time.Time { return counted.Add(tc.after) }}).Register(mux)
+			server := httptest.NewServer(mux)
+			defer server.Close()
+			s.url = server.URL
+			if status, body := s.approve(id, 1, 1); status != tc.want {
+				t.Errorf("got %d %s, want %d", status, body, tc.want)
+			}
+		})
+	}
+}
+
 func TestApprovalHappensOnceOrNotAtAll(t *testing.T) {
 	s := newShop(t)
 	id := s.draft()

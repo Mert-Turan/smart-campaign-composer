@@ -92,21 +92,27 @@ type Changes struct {
 	NameChanged      int `json:"name_changed"`
 }
 
+// CountFor is how long a reviewed audience stands although time moves its window on. In
+// a large audience somebody leaves the window every few minutes, so a stricter check
+// could ask for one refresh after another. Consent, carts and purchases get no such delay.
+const CountFor = 15 * time.Minute
+
 // Recheck returns the reviewed recipients and what changed for them since. Newly
 // eligible people and channels are ignored: they were not reviewed, so they get nothing,
 // and in a live shop they would otherwise block every approval.
-func Recheck(ctx context.Context, tx pgx.Tx, id string) ([]Recipient, Changes, error) {
+func Recheck(ctx context.Context, tx pgx.Tx, id string, now time.Time) ([]Recipient, Changes, error) {
 	rows, err := tx.Query(ctx, `
 		SELECT r.customer_id, r.first_name, r.sms, r.email,
 			`+DisqualifiedSQL+` IS NOT NULL OR c.city <> p.city
-				OR c.last_cart_addition_at < p.evaluated_at - make_interval(hours => 24 * p.window_days),
+				OR c.last_cart_addition_at < CASE WHEN $2::timestamptz - p.evaluated_at > $3 THEN $2 ELSE p.evaluated_at END
+					- make_interval(hours => 24 * p.window_days),
 			(r.sms AND NOT c.sms_consent) OR (r.email AND NOT c.email_consent),
 			r.first_name IS DISTINCT FROM c.first_name
 		FROM campaign_recipients r
 		JOIN campaigns p ON p.id = r.campaign_id
 		LEFT JOIN customers c ON c.id = r.customer_id
 		WHERE r.campaign_id = $1::uuid
-		ORDER BY r.customer_id`, id)
+		ORDER BY r.customer_id`, id, now, CountFor)
 	if err != nil {
 		return nil, Changes{}, err
 	}

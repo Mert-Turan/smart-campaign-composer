@@ -172,7 +172,7 @@ func (s *Service) Approve(ctx context.Context, id string, revision, version int)
 			slog.Error("stored content refused at approval", "campaign", id, "problems", problems)
 			return errInvalid
 		}
-		recipients, changes, err := segment.Recheck(ctx, tx, id)
+		recipients, changes, err := segment.Recheck(ctx, tx, id, s.Now())
 		if err != nil {
 			return err
 		}
