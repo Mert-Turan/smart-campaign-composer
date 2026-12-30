@@ -5,8 +5,12 @@ name: smart-campaign-test
 x-test-database: &test-database
   DATABASE_URL: postgres://campaign:campaign@postgres:5432/campaign_test
 
+# A crash must fail the tests, not disappear in a restart.
+x-restart: &no-restart "no"
+
 services:
   postgres:
+    restart: *no-restart
     environment:
       POSTGRES_DB: campaign_test
     command: ["postgres", "-c", "max_connections=400"] # tests with their own database run in parallel
@@ -19,20 +23,24 @@ services:
     environment: *test-database
 
   api:
+    restart: *no-restart
     environment:
       <<: *test-database
       MOCK_STREAM_DELAY: 15ms
       ANTHROPIC_API_KEY: "" # tests never call the live API, even if the host has a key
 
   worker:
+    restart: *no-restart
     environment: *test-database
 
   mock-provider:
+    restart: *no-restart
     environment:
       <<: *test-database
       PROVIDER_SIMULATION: ""
 
   web:
+    restart: *no-restart
     ports: !override []
 
   test:

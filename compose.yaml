@@ -8,6 +8,9 @@ x-backend: &backend
   environment:
     DATABASE_URL: postgres://campaign:campaign@postgres:5432/campaign
 
+# After a crash. A stopped container stays stopped, and a failed migration is not repeated.
+x-restart: &restart on-failure
+
 x-healthcheck: &healthcheck
   test: ["CMD", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:8080/healthz"]
   interval: 5s
@@ -19,6 +22,7 @@ x-healthcheck: &healthcheck
 services:
   postgres:
     image: postgres:17-alpine
+    restart: *restart
     environment:
       POSTGRES_USER: campaign
       POSTGRES_PASSWORD: campaign
@@ -45,6 +49,7 @@ services:
   api:
     <<: *backend
     command: ["api"]
+    restart: *restart
     environment:
       DATABASE_URL: postgres://campaign:campaign@postgres:5432/campaign
       MOCK_STREAM_DELAY: ${MOCK_STREAM_DELAY:-30ms} # pause between mock draft chunks
@@ -60,6 +65,7 @@ services:
   worker:
     <<: *backend
     command: ["worker"]
+    restart: *restart
     environment:
       DATABASE_URL: postgres://campaign:campaign@postgres:5432/campaign
       PROVIDER_URL: http://mock-provider:8080
@@ -75,6 +81,7 @@ services:
   mock-provider:
     <<: *backend
     command: ["mockprovider"]
+    restart: *restart
     environment:
       DATABASE_URL: postgres://campaign:campaign@postgres:5432/campaign
       PROVIDER_SIMULATION: ${PROVIDER_SIMULATION:-} # "on" accepts failure rules, see README.md
@@ -85,6 +92,7 @@ services:
 
   web:
     build: ./web
+    restart: *restart
     ports:
       - "127.0.0.1:${WEB_PORT:-8088}:80"
     depends_on:
