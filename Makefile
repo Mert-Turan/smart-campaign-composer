@@ -1,6 +1,6 @@
 TEST_COMPOSE = docker compose -p smart-campaign-test -f compose.yaml -f compose.test.yaml
 
-.PHONY: test measure
+.PHONY: test test-browser measure
 # A test failure keeps its own exit code. A cleanup failure fails an otherwise passing run.
 test:
 	@cmp backend/internal/content/testdata/render.json web/tests/render.json # one set of rendering cases for Go and Vue
@@ -12,6 +12,14 @@ test:
 	if [ $$cleanup -ne 0 ]; then echo "test cleanup failed with exit code $$cleanup" >&2; fi; \
 	if [ $$status -ne 0 ]; then exit $$status; fi; \
 	exit $$cleanup
+
+# Addresses, reloads, approval recovery and accessibility in Chromium. The first build
+# downloads a browser image of about 450 MB, so this is not part of `make test`.
+test-browser:
+	$(TEST_COMPOSE) --profile browser down -v --remove-orphans
+	$(TEST_COMPOSE) --profile browser build
+	@$(TEST_COMPOSE) run --rm browser; status=$$?; \
+	$(TEST_COMPOSE) --profile browser down -v --remove-orphans; exit $$status
 
 # Measures send rates with 1 to 6 workers, normal and with stalls. Takes about five minutes.
 measure:

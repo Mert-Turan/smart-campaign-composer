@@ -1,0 +1,9 @@
+{
+  "name": "smart-campaign-browser-tests",
+  "private": true,
+  "type": "module",
+  "dependencies": {
+    "axe-core": "^4",
+    "playwright-core": "^1"
+  }
+}
