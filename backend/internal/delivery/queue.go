@@ -14,8 +14,18 @@ import (
 	"smartcampaign/internal/segment"
 )
 
-// minGap spaces the attempts of one channel to about 90 a second. The limit is 100.
-const minGap = 11_112 * time.Microsecond
+const (
+	// minGap allows 80 attempts a second per channel. The limit is 100.
+	minGap = 12500 * time.Microsecond
+	// maxOpen limits the open requests per channel over all workers. A network that holds
+	// requests and releases them together can add at most these to one second's 80.
+	maxOpen = 10
+	// openAfter bad answers in a row, a channel is tested with one request at a time.
+	openAfter = 3
+	// maxCooldown limits what a provider can ask for with Retry-After.
+	maxCooldown = time.Hour
+	maxPause    = time.Minute
+)
 
 // Job is one claimed delivery.
 type Job struct {
@@ -24,90 +34,144 @@ type Job struct {
 	Channel    string
 	Subject    string
 	Body       string
-	Token      string // proves the claim
-	Attempts   int
+	Token      string        // proves the claim
+	Attempts   int           // requests that were sent
+	Retries    int           // those that used up the retry budget
+	Lookups    int           // failed ones since the latest request
 	Uncertain  bool          // an earlier attempt may have been accepted
 	Age        time.Duration // since the latest attempt
+	Waiting    time.Duration // since the approval
 }
 
 type queue struct{ db *pgxpool.Pool }
 
 // claim leases due jobs. Workers skip each other's rows. An expired lease makes a job
-// due again, so work of a crashed worker is found without a separate cleanup.
+// due again, so work of a crashed worker is found without a separate cleanup. While the
+// channel is paused, only uncertain deliveries are due: they need a lookup, not a send.
 func (q queue) claim(ctx context.Context, channel string, limit int, lease time.Duration) ([]Job, error) {
+	// A shutdown during the query could claim jobs that nobody releases until the lease ends.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
 	rows, err := q.db.Query(ctx, `
 		WITH due AS MATERIALIZED (
 			SELECT id FROM deliveries
 			WHERE channel = $1 AND status = 'pending' AND available_at <= now()
+				AND (uncertain OR EXISTS (SELECT FROM channel_pacing WHERE channel = $1 AND paused_until <= clock_timestamp()))
 			ORDER BY available_at LIMIT $2
 			FOR UPDATE SKIP LOCKED
 		)
 		UPDATE deliveries d SET lease_token = gen_random_uuid(), available_at = clock_timestamp() + $3
 		FROM due WHERE d.id = due.id
-		RETURNING d.id::text, customer_id, channel, coalesce(subject, ''), body, lease_token::text, attempts, uncertain,
-			coalesce(clock_timestamp() - attempted_at, interval '0')`, channel, limit, lease)
+		RETURNING d.id::text, customer_id, channel, coalesce(subject, ''), body, lease_token::text,
+			attempts, retries_used, lookups, uncertain,
+			coalesce(clock_timestamp() - attempted_at, interval '0'), clock_timestamp() - created_at`, channel, limit, lease)
 	if err != nil {
 		return nil, err
 	}
 	return pgx.CollectRows(rows, pgx.RowToStructByPos[Job])
 }
 
-// permit takes the channel's next slot, or says how long to wait for it. The row lock
-// makes slots unique across workers. The next slot counts from now and never from a
-// missed one, so a pause cannot build up a burst.
-func (q queue) permit(ctx context.Context, channel string) (granted time.Time, wait time.Duration, err error) {
-	err = pgx.BeginFunc(ctx, q.db, func(tx pgx.Tx) error {
-		var next time.Time
-		if err := tx.QueryRow(ctx, "SELECT next_at FROM channel_pacing WHERE channel = $1 FOR UPDATE", channel).Scan(&next); err != nil {
-			return err
-		}
-		// A new statement, so the clock is read after the lock was acquired.
-		if err := tx.QueryRow(ctx, "SELECT clock_timestamp()").Scan(&granted); err != nil {
-			return err
-		}
-		if wait = next.Sub(granted); wait > 0 {
-			return nil
-		}
-		_, err := tx.Exec(ctx, "UPDATE channel_pacing SET next_at = $2 WHERE channel = $1", channel, granted.Add(minGap))
-		return err
-	})
-	return granted, max(wait, 0), err
+var errLost = errors.New("the lease is no longer valid")
+
+// permit is the right to send one request now.
+type permit struct {
+	at      time.Time // on this machine's clock, before the slot was taken
+	testing bool      // the channel had trouble, and this request shows whether it is over
 }
 
-var (
-	errLost  = errors.New("the lease is no longer valid")
-	errStale = errors.New("the permit is too old")
-)
+// begin is the only way to a request. One transaction holds the channel's row and takes
+// the next slot, makes the final check of lease, consent and cart, and records that a
+// request may now leave. There is no permit that could outlive a pause or the check.
+// It returns how long to wait instead, or a reason why the message must not be sent.
+func (q queue) begin(ctx context.Context, j Job) (p permit, wait time.Duration, reason string, err error) {
+	err = pgx.BeginFunc(ctx, q.db, func(tx pgx.Tx) error {
+		var next time.Time
+		var trouble, open int
+		if err := tx.QueryRow(ctx, "SELECT greatest(next_at, paused_until), trouble FROM channel_pacing WHERE channel = $1 FOR UPDATE",
+			j.Channel).Scan(&next, &trouble); err != nil {
+			return err
+		}
+		p = permit{time.Now(), trouble > 0}
+		// A new statement, so the clock is read after the lock was acquired.
+		var now time.Time
+		if err := tx.QueryRow(ctx, `SELECT clock_timestamp(), count(*) FROM deliveries
+			WHERE channel = $1 AND sending_until > clock_timestamp()`, j.Channel).Scan(&now, &open); err != nil {
+			return err
+		}
+		limit := maxOpen
+		if trouble >= openAfter {
+			limit = 1
+		}
+		if wait = next.Sub(now); wait > 0 {
+			return nil
+		}
+		if open >= limit {
+			wait = 10 * time.Millisecond
+			return nil
+		}
+		wait = 0
+		err := tx.QueryRow(ctx, `
+			WITH job AS (
+				SELECT d.id, coalesce(
+					`+segment.DisqualifiedSQL+`,
+					CASE WHEN NOT (CASE d.channel WHEN 'sms' THEN c.sms_consent ELSE c.email_consent END) THEN 'consent_withdrawn' END, '') AS reason
+				FROM deliveries d
+				JOIN campaigns p ON p.id = d.campaign_id
+				LEFT JOIN customers c ON c.id = d.customer_id
+				WHERE d.id = $1::uuid
+			)
+			UPDATE deliveries d SET
+				attempts = attempts + (job.reason = '')::integer,
+				uncertain = uncertain OR job.reason = '',
+				lookups = CASE WHEN job.reason = '' THEN 0 ELSE lookups END,
+				attempted_at = CASE WHEN job.reason = '' THEN $4 ELSE attempted_at END,
+				sending_until = CASE WHEN job.reason = '' THEN $4 + $3 / 2 + interval '1 second' END
+			FROM job
+			WHERE d.id = job.id AND d.lease_token = $2::uuid AND d.status = 'pending' AND d.available_at > $4::timestamptz + $3::interval
+			RETURNING job.reason`, j.ID, j.Token, 2*requestTimeout, now).Scan(&reason)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return errLost
+		}
+		if err != nil || reason != "" {
+			return err
+		}
+		// The next slot counts from now and never from a missed one, so a stop cannot
+		// build up a burst.
+		_, err = tx.Exec(ctx, "UPDATE channel_pacing SET next_at = $2 WHERE channel = $1", j.Channel, now.Add(minGap))
+		return err
+	})
+	return p, wait, reason, err
+}
 
-// begin is the last step before a request. One statement checks the lease, the permit's
-// age, current consent and cart, and records that a request may now leave. It returns
-// a reason if the message must not be sent.
-func (q queue) begin(ctx context.Context, j Job, granted time.Time) (reason string, err error) {
-	var fresh bool
-	err = q.db.QueryRow(ctx, `
-		WITH job AS (
-			SELECT d.id, clock_timestamp() < $3::timestamptz + interval '100 milliseconds' AS fresh, coalesce(
-				`+segment.DisqualifiedSQL+`,
-				CASE WHEN NOT (CASE d.channel WHEN 'sms' THEN c.sms_consent ELSE c.email_consent END) THEN 'consent_withdrawn' END, '') AS reason
-			FROM deliveries d
-			JOIN campaigns p ON p.id = d.campaign_id
-			LEFT JOIN customers c ON c.id = d.customer_id
-			WHERE d.id = $1::uuid
-		)
-		UPDATE deliveries d SET
-			attempts = attempts + (job.fresh AND job.reason = '')::integer,
-			uncertain = uncertain OR (job.fresh AND job.reason = ''),
-			attempted_at = CASE WHEN job.fresh AND job.reason = '' THEN clock_timestamp() ELSE attempted_at END
-		FROM job
-		WHERE d.id = job.id AND d.lease_token = $2::uuid AND d.status = 'pending' AND d.available_at > clock_timestamp() + $4
-		RETURNING job.reason, job.fresh`, j.ID, j.Token, granted, 2*requestTimeout).Scan(&reason, &fresh)
-	switch {
-	case errors.Is(err, pgx.ErrNoRows):
-		return "", errLost
-	case err == nil && reason == "" && !fresh:
-		return "", errStale
+// pause stops a channel for all workers and returns for how long. A bad answer counts
+// once per pause, however many open requests fail together. Without a Retry-After the
+// pause doubles. A single server error pauses nothing until openAfter in a row.
+func (q queue) pause(ctx context.Context, channel string, atOnce bool, asked, base time.Duration) (d time.Duration, err error) {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	least := 0
+	if atOnce {
+		least = openAfter
 	}
-	return reason, err
+	err = q.db.QueryRow(ctx, `
+		WITH old AS (SELECT channel, paused_until > clock_timestamp() AS paused, trouble FROM channel_pacing WHERE channel = $1 FOR UPDATE),
+		new AS (SELECT channel, CASE WHEN paused THEN trouble ELSE greatest(trouble + 1, $2) END AS trouble, paused FROM old)
+		UPDATE channel_pacing c SET trouble = new.trouble, paused_until = greatest(c.paused_until, clock_timestamp() + CASE
+			WHEN $3::interval > interval '0' THEN $3
+			WHEN new.paused OR new.trouble < $6 THEN interval '0'
+			ELSE least($4::interval * 2 ^ least(new.trouble - $6, 20), $5) * (1 + random() / 4) END)
+		FROM new WHERE c.channel = new.channel
+		RETURNING greatest(c.paused_until - clock_timestamp(), interval '0')`,
+		channel, least, asked, base, maxPause, openAfter).Scan(&d)
+	return d, err
+}
+
+// healthy opens the channel again after a definite answer.
+func (q queue) healthy(ctx context.Context, channel string) error {
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	_, err := q.db.Exec(ctx, "UPDATE channel_pacing SET trouble = 0 WHERE channel = $1 AND paused_until <= clock_timestamp()", channel)
+	return err
 }
 
 // finish records the final result. Without the current token it changes nothing.
@@ -115,15 +179,19 @@ func (q queue) finish(ctx context.Context, j Job, status, reason string, a accep
 	return q.update(ctx, `
 		UPDATE deliveries SET status = $3, reason = nullif($4, ''), provider_id = nullif($5, ''),
 			accepted_at = CASE WHEN $3 = 'accepted' THEN $6::timestamptz END,
-			uncertain = $3 = 'unknown', finished_at = clock_timestamp(), lease_token = NULL
-		WHERE id = $1::uuid AND lease_token = $2::uuid AND status = 'pending'`, j.ID, j.Token, status, reason, a.ID, a.AcceptedAt)
+			uncertain = $3 = 'unknown', finished_at = clock_timestamp(), lease_token = NULL, sending_until = NULL,
+			retries_used = $7, lookups = $8
+		WHERE id = $1::uuid AND lease_token = $2::uuid AND status = 'pending'`,
+		j.ID, j.Token, status, reason, a.ID, a.AcceptedAt, j.Retries, j.Lookups)
 }
 
-// release gives the job back for a later claim.
-func (q queue) release(ctx context.Context, j Job, delay time.Duration, uncertain bool) error {
+// release gives the job back, as it is now, for a later claim.
+func (q queue) release(ctx context.Context, j Job, delay time.Duration) error {
 	return q.update(ctx, `
-		UPDATE deliveries SET lease_token = NULL, available_at = clock_timestamp() + $3, uncertain = $4
-		WHERE id = $1::uuid AND lease_token = $2::uuid AND status = 'pending'`, j.ID, j.Token, delay, uncertain)
+		UPDATE deliveries SET lease_token = NULL, available_at = clock_timestamp() + $3, sending_until = NULL,
+			attempts = $4, uncertain = $5, retries_used = $6, lookups = $7
+		WHERE id = $1::uuid AND lease_token = $2::uuid AND status = 'pending'`,
+		j.ID, j.Token, delay, j.Attempts, j.Uncertain, j.Retries, j.Lookups)
 }
 
 func (q queue) update(ctx context.Context, sql string, args ...any) error {

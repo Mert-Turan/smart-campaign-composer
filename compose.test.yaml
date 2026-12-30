@@ -9,6 +9,7 @@ services:
   postgres:
     environment:
       POSTGRES_DB: campaign_test
+    command: ["postgres", "-c", "max_connections=400"] # tests with their own database run in parallel
     # In-memory data: tests never touch the development volume.
     volumes: !override []
     tmpfs:
@@ -37,7 +38,9 @@ services:
     build:
       context: ./backend
       target: test
-    environment: *test-database
+    environment:
+      <<: *test-database
+      MEASURE: ${MEASURE:-} # set by `make measure`
     depends_on:
       web:
         condition: service_healthy

@@ -9,21 +9,37 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"strconv"
+	"strings"
 	"time"
 )
 
 // requestTimeout stays well below the lease.
 const requestTimeout = 5 * time.Second
 
+// freshFor limits the time between taking a slot and starting the request, so a worker
+// that was stopped in between does not send late.
+const freshFor = 100 * time.Millisecond
+
 // verdict is what a send request proved.
 type verdict int
 
 const (
-	ambiguous verdict = iota // it may or may not have been accepted
-	accepted
-	refused  // certainly not accepted, and worth another try
-	rejected // certainly not accepted, and it never will be
+	ambiguous   verdict = iota // it may or may not have been accepted
+	accepted                   // the provider has the message
+	unavailable                // certainly not accepted, and no message would be right now
+	rejected                   // certainly not accepted, and this message never will be
+	conflict                   // the provider has another message under this key
+	unsent                     // no request was made
 )
+
+type answer struct {
+	verdict    verdict
+	acceptance acceptance
+	silent     bool          // no HTTP response, or one that says the provider is down
+	retryAfter time.Duration // zero without a usable value
+	err        error
+}
 
 type acceptance struct {
 	ID         string    `json:"id"`
@@ -35,52 +51,90 @@ type client struct {
 	http *http.Client
 }
 
-func newClient(url string) client {
+func newClient(url string, transport http.RoundTripper) client {
 	return client{url, &http.Client{
 		Timeout:       requestTimeout,
+		Transport:     transport,
 		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse },
 	}}
 }
 
-func (c client) send(ctx context.Context, j Job) (acceptance, verdict, error) {
+func (c client) send(ctx context.Context, j Job, p permit) answer {
 	body, err := json.Marshal(map[string]string{
 		"channel": j.Channel, "recipient": fmt.Sprintf("synthetic-%d", j.CustomerID), "subject": j.Subject, "body": j.Body,
 	})
 	if err != nil {
-		return acceptance{}, rejected, err
+		return answer{verdict: rejected, err: err}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url+"/messages", bytes.NewReader(body))
 	if err != nil {
-		return acceptance{}, rejected, err
+		return answer{verdict: unavailable, silent: true, err: err} // a wrong address, not a wrong message
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Idempotency-Key", j.ID)
 	// net/http repeats a request with this header by itself when a connection breaks.
 	// That attempt would skip the consent check and the rate limit. It needs GetBody.
 	req.GetBody = nil
+	if late := time.Since(p.at); late > freshFor {
+		return answer{verdict: unsent, err: fmt.Errorf("the slot was %s old", late.Round(time.Millisecond))}
+	}
 	res, err := c.http.Do(req)
 	if err != nil {
 		var dial *net.OpError
 		if errors.As(err, &dial) && dial.Op == "dial" {
-			return acceptance{}, refused, err // no connection, so nothing was sent
+			return answer{verdict: unavailable, silent: true, err: err} // no connection, so nothing was sent
 		}
-		return acceptance{}, ambiguous, err
+		return answer{verdict: ambiguous, silent: true, err: err}
 	}
 	defer res.Body.Close()
-	switch {
-	case res.StatusCode == http.StatusOK || res.StatusCode == http.StatusCreated:
-		if a, err := readAcceptance(res); err == nil {
-			return a, accepted, nil
-		} else {
-			return a, ambiguous, err
+	return classify(res)
+}
+
+// classify holds the whole policy for HTTP answers. DECISIONS.md D6 explains it.
+func classify(res *http.Response) answer {
+	a := answer{err: errors.New(res.Status)}
+	switch code := res.StatusCode; {
+	case code == http.StatusOK || code == http.StatusCreated:
+		if a.acceptance, a.err = readAcceptance(res); a.err == nil {
+			a.verdict = accepted
 		}
-	case res.StatusCode == http.StatusTooManyRequests:
-		return acceptance{}, refused, errors.New(res.Status)
-	case res.StatusCode >= 400 && res.StatusCode < 500 && res.StatusCode != http.StatusRequestTimeout:
-		return acceptance{}, rejected, errors.New(res.Status)
+	case code == http.StatusTooManyRequests:
+		a.verdict, a.retryAfter = unavailable, retryAfter(res.Header, time.Now())
+	case code == http.StatusConflict:
+		a.verdict = conflict
+	case code == http.StatusBadRequest || code == http.StatusRequestEntityTooLarge ||
+		code == http.StatusUnsupportedMediaType || code == http.StatusUnprocessableEntity:
+		a.verdict = rejected
+	case code == http.StatusServiceUnavailable:
+		a.silent, a.retryAfter = true, retryAfter(res.Header, time.Now())
+	case code >= 500 || code == http.StatusRequestTimeout || code < 300:
+		// It may have been accepted before the error.
 	default:
-		return acceptance{}, ambiguous, errors.New(res.Status)
+		// 401, 403, 404, redirects and the like: our address or credentials are wrong.
+		a.verdict = unavailable
 	}
+	return a
+}
+
+// retryAfter reads both forms of the header. A date counts from the provider's own
+// clock if it sent one. Anything unusable or already over returns zero.
+func retryAfter(h http.Header, now time.Time) time.Duration {
+	value := strings.TrimSpace(h.Get("Retry-After"))
+	if value != "" && strings.Trim(value, "0123456789") == "" {
+		seconds, err := strconv.ParseInt(value, 10, 64)
+		if err != nil || seconds > int64(maxCooldown/time.Second) {
+			return maxCooldown
+		}
+		return time.Duration(seconds) * time.Second
+	}
+	at, err := http.ParseTime(value)
+	if err != nil {
+		return 0
+	}
+	if date, err := http.ParseTime(h.Get("Date")); err == nil {
+		now = date
+	}
+	return min(max(at.Sub(now), 0), maxCooldown)
 }
 
 // lookup asks for an earlier acceptance and never sends anything.

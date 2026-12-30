@@ -32,7 +32,11 @@ var databases atomic.Int64
 func emptyDatabase(t *testing.T) (context.Context, *pgxpool.Pool) {
 	t.Helper()
 	_, admin := openDatabase(t) // refuses anything but the test server
-	ctx, cancel := context.WithTimeout(context.Background(), time.Minute)
+	patience := time.Minute
+	if os.Getenv("MEASURE") != "" {
+		patience = 5 * time.Minute
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), patience)
 	t.Cleanup(cancel)
 	name := fmt.Sprintf("%s_%d_%d", testDatabase, os.Getpid(), databases.Add(1))
 	if _, err := admin.Exec(ctx, "CREATE DATABASE "+name); err != nil {
@@ -466,11 +470,11 @@ func TestUpgradeKeepsExistingCampaigns(t *testing.T) {
 func TestStackDeliversAnApprovedCampaign(t *testing.T) {
 	ctx, pool := openDatabase(t)
 	s := &shop{T: t, ctx: ctx, pool: pool, url: "http://web/api"}
-	s.exec("UPDATE channel_pacing SET next_at = now() + interval '1 hour' WHERE channel = 'sms'") // hold SMS back
+	s.exec("UPDATE channel_pacing SET paused_until = now() + interval '1 hour' WHERE channel = 'sms'") // hold SMS back
 	t.Cleanup(func() {
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
-		_, _ = pool.Exec(ctx, "UPDATE channel_pacing SET next_at = now()")
+		_, _ = pool.Exec(ctx, "UPDATE channel_pacing SET paused_until = now()")
 		_, _ = pool.Exec(ctx, "UPDATE customers SET sms_consent = true WHERE id = 6")
 	})
 	brief, _ := json.Marshal(map[string]string{"brief": loadEvaluation(t)[0].Brief})
@@ -513,7 +517,7 @@ func TestStackDeliversAnApprovedCampaign(t *testing.T) {
 	if p.State != "sending" || p.SMS.Pending != 2 {
 		t.Errorf("with SMS held back: %+v", p)
 	}
-	s.exec("UPDATE channel_pacing SET next_at = now() WHERE channel = 'sms'")
+	s.exec("UPDATE channel_pacing SET paused_until = now() WHERE channel = 'sms'")
 	for next() {
 	}
 	want := campaign.Progress{

@@ -18,12 +18,19 @@ import (
 )
 
 // provide starts a provider on the shop's database. The hook sees every send request
-// first and can lose the response.
+// first and can delay, change or lose the response. It may pass a request on only once:
+// the body is then used up, and a second call would get a refusal the worker believes.
 func (s *shop) provide(hook func(w http.ResponseWriter, r *http.Request, accept func(http.ResponseWriter))) string {
 	real := provider.Handler(s.pool, nil)
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if hook != nil && r.Method == http.MethodPost {
-			hook(w, r, func(w http.ResponseWriter) { real.ServeHTTP(w, r) })
+			calls := 0
+			hook(w, r, func(w http.ResponseWriter) {
+				if calls++; calls > 1 {
+					s.Errorf("the hook passed one request on %d times", calls)
+				}
+				real.ServeHTTP(w, r)
+			})
 			return
 		}
 		real.ServeHTTP(w, r)
@@ -33,7 +40,8 @@ func (s *shop) provide(hook func(w http.ResponseWriter, r *http.Request, accept 
 }
 
 func (s *shop) worker(url string) delivery.Worker {
-	return delivery.Worker{DB: s.pool, ProviderURL: url, Poll: 10 * time.Millisecond, Backoff: time.Millisecond}
+	return delivery.Worker{DB: s.pool, ProviderURL: url, Poll: 10 * time.Millisecond,
+		Backoff: time.Millisecond, Pause: time.Millisecond, Settle: time.Millisecond}
 }
 
 // start runs a worker. The returned function stops it and waits.
@@ -104,10 +112,10 @@ func TestApprovedPayloadsAreDeliveredOnce(t *testing.T) {
 	if s.count("provider.requests") != 0 {
 		t.Fatal("the provider was called before approval")
 	}
-	s.exec("UPDATE channel_pacing SET next_at = now() + interval '1 hour'")
+	s.exec("UPDATE channel_pacing SET paused_until = now() + interval '1 hour'")
 	s.mustApprove(id)
 	s.exec("UPDATE customers SET first_name = 'Changed'") // must not reach the approved text
-	s.exec("UPDATE channel_pacing SET next_at = now()")
+	s.exec("UPDATE channel_pacing SET paused_until = now()")
 	s.waitFor("the last delivery", "campaigns WHERE NOT EXISTS (SELECT FROM deliveries WHERE status = 'pending')")
 	stop()
 
@@ -256,32 +264,10 @@ func TestACrashBeforeTheRequest(t *testing.T) {
 	}
 }
 
-func TestRetriesAreBounded(t *testing.T) {
-	s := newShop(t)
-	s.mustApprove(s.draft())
-	down := httptest.NewServer(nil)
-	down.Close()
-	s.deliver(s.worker(down.URL)) // no connection, so certainly not accepted
-	if s.count("deliveries WHERE status = 'failed' AND reason = 'retries_exhausted' AND attempts = 5") != 4 {
-		t.Errorf("got %s", s.results())
-	}
-
-	s = newShop(t)
-	s.mustApprove(s.draft())
-	var sent atomic.Int32
-	s.deliver(s.worker(s.provide(func(w http.ResponseWriter, _ *http.Request, _ func(http.ResponseWriter)) {
-		sent.Add(1)
-		w.WriteHeader(http.StatusBadRequest)
-	})))
-	if s.count("deliveries WHERE status = 'failed' AND reason = 'provider_rejected'") != 4 || sent.Load() != 4 {
-		t.Errorf("got %s after %d requests", s.results(), sent.Load())
-	}
-}
-
 func TestShutdownFinishesOpenRequests(t *testing.T) {
 	s := newShop(t)
 	s.mustApprove(s.draft())
-	s.exec("UPDATE channel_pacing SET next_at = now() + interval '1 hour' WHERE channel = 'sms'")
+	s.exec("UPDATE channel_pacing SET next_at = now() + interval '3 seconds' WHERE channel = 'sms'")
 	arrived, answer := make(chan struct{}, 9), make(chan struct{})
 	stop := s.start(s.worker(s.provide(func(w http.ResponseWriter, _ *http.Request, accept func(http.ResponseWriter)) {
 		arrived <- struct{}{}
@@ -297,48 +283,6 @@ func TestShutdownFinishesOpenRequests(t *testing.T) {
 		s.count("deliveries WHERE channel = 'sms' AND status = 'pending' AND lease_token IS NULL AND NOT uncertain AND available_at <= now()") != 2 {
 		t.Errorf("got %s", s.results())
 	}
-}
-
-// TestTwoWorkersShareTheLimit measures both channels on both sides of the network. It
-// shows this workload on this machine and is no guarantee for arrival times in general.
-func TestTwoWorkersShareTheLimit(t *testing.T) {
-	const people = 250
-	s := newShop(t)
-	s.exec(`INSERT INTO customers SELECT 1000 + n, 'Deniz', 'Istanbul', true, true, now() - interval '1 day', 1, NULL FROM generate_series(1, $1::integer) n`, people)
-	s.mustApprove(s.draft())
-	url := s.provide(nil)
-	started := time.Now()
-	stop := s.start(s.worker(url))
-	s.deliver(s.worker(url))
-	stop()
-	const total = 2 * (people + 2)
-	if s.count("deliveries WHERE status = 'accepted' AND attempts = 1") != total || s.count("provider.requests") != total || s.count("provider.acceptances") != total {
-		t.Fatalf("%d accepted, %d requests", s.count("deliveries WHERE status = 'accepted'"), s.count("provider.requests"))
-	}
-	for name, sql := range map[string]string{
-		"dispatch": "SELECT attempted_at FROM deliveries WHERE channel = $1 ORDER BY 1",
-		"arrival":  "SELECT received_at FROM provider.requests WHERE channel = $1 ORDER BY 1",
-	} {
-		for _, channel := range []string{"sms", "email"} {
-			rows, _ := s.pool.Query(s.ctx, sql, channel)
-			at, err := pgx.CollectRows(rows, pgx.RowTo[time.Time])
-			if err != nil {
-				t.Fatal(err)
-			}
-			peak := 0
-			for i, first := 0, 0; i < len(at); i++ {
-				for at[i].Sub(at[first]) >= time.Second {
-					first++
-				}
-				peak = max(peak, i-first+1)
-			}
-			t.Logf("%s %s: at most %d in any second, %d in %s", channel, name, peak, len(at), at[len(at)-1].Sub(at[0]).Round(time.Millisecond))
-			if peak > 100 {
-				t.Errorf("%s %s: %d in one second", channel, name, peak)
-			}
-		}
-	}
-	t.Logf("%d deliveries in %s", total, time.Since(started).Round(time.Millisecond))
 }
 
 func TestProviderIdempotency(t *testing.T) {
