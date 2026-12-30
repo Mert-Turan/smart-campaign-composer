@@ -12,6 +12,8 @@ export interface Tally {
   skipped: number
   failed: number
   unknown: number
+  /** The provider asked for a break or does not answer, so nothing is sent right now. */
+  paused: boolean
 }
 
 /** Counts of stored delivery results. */
@@ -66,32 +68,69 @@ async function request(url: string, body: unknown, signal: AbortSignal): Promise
   }
 }
 
+interface Follower {
+  onProgress: (progress: Progress) => void
+  /** The server was heard, so what is shown is current. */
+  onAlive: () => void
+  onLost: () => void
+}
+
 /**
  * Follows the stored results until every delivery has one. EventSource suits this GET:
- * it reconnects by itself, and every event is complete. It gives up after an HTTP error,
- * so that case is retried here. Returns a function that stops it.
+ * it reconnects by itself, and every event is complete. It gives up after an HTTP error
+ * and does not notice a connection that only looks open, so both cases connect again
+ * here. The server sends at least a ping every 5 seconds. Returns a function that stops it.
  */
-export function followProgress(id: string, onProgress: (progress: Progress) => void, onLost: () => void, retryMs = 3000): () => void {
-  let source: EventSource
-  let timer: ReturnType<typeof setTimeout> | undefined
+export function followProgress(id: string, { onProgress, onAlive, onLost }: Follower, retryMs = 3000, silenceMs = 12_000): () => void {
+  let source: EventSource | undefined
+  let retry: ReturnType<typeof setTimeout> | undefined
+  let silence: ReturnType<typeof setTimeout> | undefined
+
   function connect() {
-    source = new EventSource(`${path(id)}/events`)
-    source.addEventListener('progress', (event) => {
+    stop()
+    const mine = new EventSource(`${path(id)}/events`)
+    source = mine
+    const listen = () => {
+      clearTimeout(silence)
+      silence = setTimeout(() => {
+        onLost()
+        connect()
+      }, silenceMs)
+    }
+    listen()
+    const heard = () => {
+      listen()
+      onAlive()
+    }
+    mine.addEventListener('ping', heard)
+    mine.addEventListener('progress', (event) => {
       const progress = parse((event as MessageEvent<string>).data)
       if (!isProgress(progress)) return
-      if (!pending(progress)) source.close() // the server closes too, and must not be asked again
+      heard()
+      if (!pending(progress)) finish() // the server closes too, and must not be asked again
       onProgress(progress)
     })
-    source.addEventListener('error', () => {
+    mine.addEventListener('error', () => {
       onLost()
-      if (source.readyState === EventSource.CLOSED) timer = setTimeout(connect, retryMs)
+      if (mine.readyState !== EventSource.CLOSED) return
+      clearTimeout(silence)
+      retry = setTimeout(connect, retryMs)
     })
   }
-  connect()
-  return () => {
-    clearTimeout(timer)
-    source.close()
+  function stop() {
+    clearTimeout(retry)
+    clearTimeout(silence)
+    source?.close()
   }
+  function finish() {
+    stop()
+    globalThis.removeEventListener?.('online', connect)
+    globalThis.removeEventListener?.('offline', onLost)
+  }
+  globalThis.addEventListener?.('online', connect)
+  globalThis.addEventListener?.('offline', onLost)
+  connect()
+  return finish
 }
 
 export const pending = (progress: Progress) => progress.sms.pending + progress.email.pending
@@ -101,7 +140,7 @@ const isState = (value: unknown): value is CampaignState => states.some((state) 
 function isTally(value: unknown): value is Tally {
   if (!isRecord(value)) return false
   const parts = [value.pending, value.accepted, value.skipped, value.failed, value.unknown]
-  return isCount(value.total) && parts.every(isCount) && value.total === (parts as number[]).reduce((sum, n) => sum + n, 0)
+  return typeof value.paused === 'boolean' && isCount(value.total) && parts.every(isCount) && value.total === (parts as number[]).reduce((sum, n) => sum + n, 0)
 }
 
 export function isProgress(value: unknown): value is Progress {

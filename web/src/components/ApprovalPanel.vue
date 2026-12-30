@@ -3,12 +3,13 @@ import { computed } from 'vue'
 import type { Failure } from '../lib/audienceApi.ts'
 import type { Campaign } from '../lib/campaignApi.ts'
 import { describeReviewFailure } from '../lib/failureText.ts'
+import { dateTime } from '../lib/time.ts'
 import AppIcon from './AppIcon.vue'
 import FailureNotice from './FailureNotice.vue'
 
 const props = defineProps<{
   campaign: Campaign
-  busy: 'loading' | 'approving' | 'refreshing' | null
+  busy: 'loading' | 'approving' | 'checking' | 'refreshing' | null
   failure: Failure | null
   refreshed: boolean
 }>()
@@ -22,6 +23,7 @@ const recoveries: Record<string, string> = {
   audience_changed: 'Update the audience',
   content_changed: 'Load the newest messages',
   campaign_approved: 'Show delivery status',
+  approval_unknown: 'Check again',
 }
 const recovery = computed(() => recoveries[props.failure?.code ?? ''])
 const approve = () => {
@@ -64,12 +66,16 @@ const approve = () => {
     <ul>
       <li v-for="(condition, index) in campaign.preview.targeting.conditions" :key="index">{{ condition }}</li>
     </ul>
+    <p class="counted">
+      Audience counted on <time :datetime="campaign.preview.targeting.evaluated_at">{{ dateTime(campaign.preview.targeting.evaluated_at) }}</time>, your local time.
+      If somebody no longer matches when you approve, you review the new numbers first.
+    </p>
 
     <div class="next">
       <FailureNotice v-if="failure" v-bind="describeReviewFailure(failure)" />
       <button v-if="recovery" type="button" class="button primary" :disabled="busy !== null" @click="$emit('recover')">{{ recovery }}</button>
       <button v-else type="button" class="button primary" :class="{ loading: busy }" :aria-disabled="busy !== null" aria-describedby="approve-note" @click="approve">
-        {{ busy === 'approving' ? 'Approving' : `Approve & send ${messages}` }}
+        {{ busy === 'approving' ? 'Approving' : busy === 'checking' ? 'Checking the approval' : `Approve & send ${messages}` }}
       </button>
       <p id="approve-note" class="note">
         {{ recovery ? 'This sends nothing.' : 'This can’t be undone.' }} The provider is simulated, so no real SMS or email is sent.
@@ -149,6 +155,11 @@ ul {
 }
 li::marker {
   color: var(--primary);
+}
+.counted {
+  margin-top: 12px;
+  color: var(--muted);
+  font-size: 14px;
 }
 .next {
   display: grid;

@@ -19,6 +19,8 @@ const props = defineProps<{
   generating: boolean
   saving: boolean
   dirty: boolean
+  /** Another step is opening, so nothing may change underneath it. */
+  busy: boolean
   edited: boolean
   writing: ContentField | null
   failure: Failure | null
@@ -38,7 +40,7 @@ const state = computed(() => {
   if (props.saving) return 'Saving'
   return props.dirty ? 'Unsaved changes' : 'Saved'
 })
-const locked = computed(() => props.generating || !props.ready || confirming.value)
+const locked = computed(() => props.generating || props.busy || !props.ready || confirming.value)
 
 const field = (name: ContentField) => ({
   value: props.content[name],
@@ -63,7 +65,7 @@ function replace() {
 }
 function save() {
   if (confirming.value) confirmation.value?.focus() // answer the open question first
-  else if (props.dirty && !props.saving && !props.newer) emit('save')
+  else if (props.dirty && !props.saving && !props.busy && !props.newer) emit('save')
 }
 </script>
 
@@ -112,11 +114,11 @@ function save() {
     />
     <div class="actions">
       <button v-if="generating" type="button" class="link" @click="$emit('cancel')">Cancel</button>
-      <button v-else-if="ready" ref="regenerateButton" type="button" class="link" :disabled="saving || confirming || !!newer" @click="regenerate">
+      <button v-else-if="ready" ref="regenerateButton" type="button" class="link" :disabled="saving || busy || confirming || !!newer" @click="regenerate">
         Generate new drafts
       </button>
-      <button v-if="!ready && !generating" type="button" class="button primary" @click="$emit('generate')">Generate drafts</button>
-      <button v-else type="submit" class="button primary" :class="{ loading: saving }" :aria-disabled="!dirty || saving || generating || confirming || !!newer">
+      <button v-if="!ready && !generating" type="button" class="button primary" :disabled="busy" @click="$emit('generate')">Generate drafts</button>
+      <button v-else type="submit" class="button primary" :class="{ loading: saving }" :aria-disabled="!dirty || saving || busy || generating || confirming || !!newer">
         {{ saving ? 'Saving' : 'Save changes' }}
       </button>
     </div>

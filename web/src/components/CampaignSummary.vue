@@ -2,14 +2,14 @@
 import type { AudiencePreview } from '../lib/audienceApi.ts'
 import AppIcon from './AppIcon.vue'
 
-defineProps<{ preview: AudiencePreview; back: string }>()
+defineProps<{ preview: AudiencePreview; back: string; disabled: boolean }>()
 defineEmits<{ back: [] }>()
 const number = (value: number) => value.toLocaleString('en-US')
 </script>
 
 <template>
   <div class="summary">
-    <button type="button" class="link" @click="$emit('back')"><AppIcon name="back" />{{ back }}</button>
+    <button type="button" class="link" :disabled="disabled" @click="$emit('back')"><AppIcon name="back" />{{ back }}</button>
     <dl>
       <div>
         <dt>Customers</dt>

@@ -15,10 +15,12 @@ import PaperPlane from './components/PaperPlane.vue'
 import ReviewMessages from './components/ReviewMessages.vue'
 import type { Campaign } from './lib/campaignApi.ts'
 import { describeReviewFailure } from './lib/failureText.ts'
+import { allowedStep, home, type Address } from './lib/navigation.ts'
 import { morph } from './lib/morph.ts'
 import { useAudiencePreview } from './lib/useAudiencePreview.ts'
 import { useCampaign } from './lib/useCampaign.ts'
 import { useContentDraft } from './lib/useContentDraft.ts'
+import { useNavigation } from './lib/useNavigation.ts'
 import { useServiceStatus } from './lib/useServiceStatus.ts'
 
 const brief = ref('')
@@ -28,27 +30,26 @@ const campaignId = computed(() => preview.value?.campaign_id)
 const {
   content, generating, saving, writing, saved, failure: contentFailure, problems, newer, dirty, edited, generate, save, edit, cancel, adopt, offer, resolve,
 } = useContentDraft(campaignId)
-const { campaign, failure: reviewFailure, busy, refreshed, lost, open, approve, recover, clear } = useCampaign()
-const serviceUnavailable = useServiceStatus()
+const { campaign, failure: reviewFailure, busy, refreshed, lost, updatedAt, open, approve, recover, clear } = useCampaign()
+const { unavailable: serviceUnavailable, mode } = useServiceStatus()
 
-const step = ref<'audience' | 'content' | 'review'>('audience')
+const { address, go } = useNavigation(mayLeave, arrive)
+const step = computed(() => address.value.step ?? 'audience')
 const opening = ref(false)
 const view = computed(() => {
   if (opening.value) return 'opening'
-  return preview.value ? step.value : 'brief'
+  if (!preview.value) return 'brief'
+  if (!campaignId.value) return 'audience' // nobody can be messaged, so nothing was stored
+  if (address.value.id !== campaignId.value) return 'brief'
+  return step.value === 'delivery' ? 'review' : step.value
 })
-const approved = computed(() => step.value === 'review' && !!campaign.value?.approved_at)
+const approved = computed(() => step.value === 'delivery' && !!campaign.value?.approved_at)
 
-const idInAddress = () => location.pathname.match(/^\/campaigns\/([0-9a-f-]{36})$/)?.[1]
-
+watch(campaignId, (id) => campaign.value?.campaign_id !== id && clear(), { flush: 'sync' })
+// However this page learns about an approval, only the delivery can be shown afterwards.
 watch(
-  campaignId,
-  (id) => {
-    step.value = 'audience'
-    if (campaign.value?.campaign_id !== id) clear()
-    // The address reopens the campaign after a reload.
-    if (!opening.value || id) history.replaceState(null, '', id ? `/campaigns/${id}` : '/')
-  },
+  () => campaign.value?.approved_at && campaign.value.campaign_id,
+  (id) => id && id === address.value.id && go({ id, step: 'delivery' }, true),
   { flush: 'sync' },
 )
 
@@ -59,21 +60,57 @@ function show(stored: Campaign) {
   if (stored.content && (!dirty.value || stored.approved_at)) adopt(stored.content)
 }
 
-onMounted(async () => {
-  const id = idInAddress()
+/** Saved work can be reopened from its address. Unsaved edits cannot. */
+function mayLeave(to: Address) {
+  return !dirty.value || to.id === campaignId.value || confirm('Leave this campaign? Your unsaved changes will be lost.')
+}
+
+/** After Back or Forward. This loads what an address shows and never changes a campaign. */
+function arrive(to: Address) {
+  visit++
+  opening.value = false
+  if (!to.id) {
+    clear()
+    invalidate()
+  } else if (to.id !== campaignId.value) {
+    invalidate()
+    void openAddress(to)
+  } else {
+    const allowed = allowedStep(to.step, { saved: !!saved.value, approved: !!campaign.value?.approved_at })
+    if (allowed === 'review' && !reviewBlocked.value) void openReview(true)
+    else go({ id: to.id, step: allowed === 'review' ? 'content' : allowed }, true)
+  }
+}
+
+let visit = 0
+/** Opens a stored campaign at the step it allows. */
+async function openAddress({ id, step: asked }: Address) {
   if (!id) return
+  const mine = ++visit
   opening.value = true
+  clear()
   const stored = await open(id)
+  if (mine !== visit) return
   if (stored) {
     show(stored)
-    if (campaignId.value && stored.content) step.value = stored.approved_at ? 'review' : 'content'
+    go({ id, step: campaignId.value ? allowedStep(asked, { saved: !!stored.content, approved: !!stored.approved_at }) : 'audience' }, true)
+  } else if (reviewFailure.value?.code === 'campaign_not_found') {
+    go(home, true)
   }
   opening.value = false
-})
+}
+onMounted(() => (address.value.id ? openAddress(address.value) : go(home, true)))
 
-/** Generates only when there is nothing to come back to. */
+async function analyzeBrief() {
+  clear() // also the failure of an address that could not be opened
+  await analyze()
+  if (campaignId.value) go({ id: campaignId.value, step: 'audience' })
+}
+
+/** Generates only because the marketer asked to continue, and only if there is nothing to come back to. */
 function openContent() {
-  step.value = 'content'
+  if (!campaignId.value) return
+  go({ id: campaignId.value, step: 'content' })
   if (!saved.value && !newer.value) void generate()
 }
 
@@ -84,30 +121,47 @@ const reviewBlocked = computed(() => {
   return dirty.value || saving.value ? 'Save your changes first.' : ''
 })
 
-/** Shows the stored campaign, which is what an approval refers to. */
-async function openReview() {
-  if (!campaignId.value) return
-  const stored = await open(campaignId.value)
-  if (!stored?.content) return
-  if (!stored.approved_at && saved.value && stored.content.revision !== saved.value.revision) {
+/**
+ * Shows the stored campaign, which is what an approval refers to. The editor is locked
+ * meanwhile. `back` means that the address already names the review.
+ */
+async function openReview(back = false) {
+  const mine = visit
+  const id = campaignId.value
+  if (!id || reviewBlocked.value) return
+  opening.value = back && !campaign.value
+  const stored = await open(id)
+  if (mine !== visit) return // moved on meanwhile
+  opening.value = false
+  if (stored?.approved_at) return show(stored) // the address already says delivery
+  if (stored?.content && stored.content.revision !== saved.value?.revision) {
     offer(stored.content) // somebody saved meanwhile. Decide on the messages before the review.
-    return
+  } else if (stored?.content) {
+    show(stored)
+    return go({ id, step: 'review' }, back)
   }
-  show(stored)
-  step.value = 'review'
+  if (back) go({ id, step: 'content' }, true)
 }
 async function recoverReview() {
   const stored = await recover()
   if (!stored) return
   show(stored)
-  if (campaignId.value) step.value = 'review'
+  if (!campaignId.value) go({ id: stored.campaign_id, step: 'audience' }, true)
 }
 // Approved in another tab: there is nothing left to edit here.
-watch(contentFailure, (now) => now?.code === 'campaign_approved' && void openReview())
+watch(contentFailure, async (now) => {
+  if (now?.code !== 'campaign_approved' || !campaignId.value) return
+  const stored = await open(campaignId.value)
+  if (stored?.approved_at) show(stored)
+})
 
+function editBrief() {
+  invalidate()
+  go(home)
+}
 function restart() {
   brief.value = ''
-  invalidate()
+  editBrief()
 }
 
 const heading = useTemplateRef('heading')
@@ -159,6 +213,7 @@ const announcement = computed(() => {
   if (view.value === 'content') return saved.value && !dirty.value ? 'Messages saved and ready to edit.' : ''
   if (view.value === 'review') {
     if (busy.value === 'approving') return 'Approving the campaign.'
+    if (busy.value === 'checking') return 'No answer yet. Checking if the campaign was approved.'
     // Only the milestones: a running count would talk over everything else.
     return { draft: '', queued: 'Campaign approved.', sending: 'Sending.', completed: 'Delivery completed.', completed_with_failures: 'Delivery completed with failures.' }[
       campaign.value?.state ?? 'draft'
@@ -185,9 +240,9 @@ onUnmounted(() => window.removeEventListener('beforeunload', onLeave))
 </script>
 
 <template>
-  <AppHeader :current="view === 'content' ? 1 : view === 'review' ? 2 : 0" />
+  <AppHeader :mode="mode" :current="view === 'content' ? 1 : view === 'review' ? 2 : 0" />
   <main :class="[view, { reviewing: view !== 'brief' && view !== 'opening', approved }]">
-    <PaperPlane :small="view !== 'brief'" :busy="loading || generating || busy === 'approving' || (approved && campaign?.state === 'sending')" />
+    <PaperPlane :small="view !== 'brief'" :busy="loading || generating || busy === 'approving' || busy === 'checking' || (approved && campaign?.state === 'sending')" />
     <div :key="view + approved" class="intro">
       <p class="eyebrow">{{ copy.eyebrow }}</p>
       <h1 ref="heading" tabindex="-1">{{ copy.title }}</h1>
@@ -197,10 +252,13 @@ onUnmounted(() => window.removeEventListener('beforeunload', onLeave))
     <p v-if="serviceUnavailable && !failure" class="service" role="status">
       <AppIcon name="alert" />The service isn’t ready. You can keep writing. We’ll check again every few seconds.
     </p>
-    <FailureNotice v-if="view === 'brief' && reviewFailure" class="opening-failure" v-bind="describeReviewFailure(reviewFailure)" />
+    <div v-if="view === 'brief' && reviewFailure" class="opening-failure">
+      <FailureNotice v-bind="describeReviewFailure(reviewFailure)" />
+      <button v-if="address.id" type="button" class="link" @click="openAddress(address)">Open the campaign again</button>
+    </div>
 
-    <CampaignSummary v-if="preview && view === 'content'" :preview="preview" back="Back to audience" @back="step = 'audience'" />
-    <button v-if="view === 'review' && !approved" type="button" class="link back" :disabled="busy === 'approving'" @click="step = 'content'">
+    <CampaignSummary v-if="preview && view === 'content'" :preview="preview" back="Back to audience" :disabled="busy !== null" @back="go({ id: campaignId!, step: 'audience' })" />
+    <button v-if="view === 'review' && !approved" type="button" class="link back" :disabled="busy !== null" @click="go({ id: campaignId!, step: 'content' })">
       <AppIcon name="back" />Back to messages
     </button>
 
@@ -216,6 +274,7 @@ onUnmounted(() => window.removeEventListener('beforeunload', onLeave))
           :generating="generating"
           :saving="saving"
           :dirty="dirty"
+          :busy="busy !== null"
           :edited="edited"
           :writing="writing"
           :failure="contentFailure"
@@ -227,7 +286,7 @@ onUnmounted(() => window.removeEventListener('beforeunload', onLeave))
           @cancel="cancel"
           @resolve="resolve"
         />
-        <BriefSummary v-else-if="preview" class="settle" :brief="brief" :preview="preview" :loses-edits="edited" @edit="invalidate" />
+        <BriefSummary v-else-if="preview" class="settle" :brief="brief" :preview="preview" :loses-edits="edited" @edit="editBrief" />
         <BriefComposer
           v-else
           ref="composer"
@@ -235,22 +294,22 @@ onUnmounted(() => window.removeEventListener('beforeunload', onLeave))
           class="settle"
           :loading="loading"
           :failure="failure"
-          @analyze="analyze"
+          @analyze="analyzeBrief"
           @cancel="invalidate"
         />
       </section>
       <!-- Moving on must respond at once, so the second panel animates in but not out. -->
       <Transition name="enter" @leave="(_, done) => done()">
         <section v-if="view === 'review' && campaign" :key="approved ? 'delivery' : 'approval'" class="card aside" :aria-label="approved ? 'Delivery' : 'Approval'">
-          <DeliveryProgress v-if="campaign.progress" :campaign="campaign" :progress="campaign.progress" :lost="lost" @restart="restart" />
+          <DeliveryProgress v-if="campaign.progress" :campaign="campaign" :progress="campaign.progress" :lost="lost" :updated-at="updatedAt" @restart="restart" />
           <ApprovalPanel v-else :campaign="campaign" :busy="busy" :failure="reviewFailure" :refreshed="refreshed" @approve="approve" @recover="recoverReview" />
         </section>
         <section v-else-if="view === 'content'" key="content" class="card aside" aria-label="Preview">
-          <MessagePreview :content="content" :saved="saved" :dirty="dirty" :generating="generating" :blocked="reviewBlocked" @review="openReview" />
+          <MessagePreview :content="content" :saved="saved" :dirty="dirty" :generating="generating" :blocked="busy ? 'Opening the review.' : reviewBlocked" @review="openReview()" />
           <FailureNotice v-if="reviewFailure" class="review-failure" v-bind="describeReviewFailure(reviewFailure)" />
         </section>
         <section v-else-if="preview" key="audience" class="card aside" aria-label="Audience preview">
-          <AudiencePanel class="audience" :preview="preview" @edit="invalidate" @continue="openContent" />
+          <AudiencePanel class="audience" :preview="preview" @edit="editBrief" @continue="openContent" />
         </section>
       </Transition>
     </div>
@@ -268,6 +327,9 @@ onUnmounted(() => window.removeEventListener('beforeunload', onLeave))
   margin-top: 28px;
 }
 .opening-failure {
+  display: grid;
+  justify-items: start;
+  gap: 10px;
   margin-top: 24px;
 }
 .review-failure {

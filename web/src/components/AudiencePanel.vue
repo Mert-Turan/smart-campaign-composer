@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed } from 'vue'
 import type { AudiencePreview } from '../lib/audienceApi.ts'
+import { dateTime } from '../lib/time.ts'
 import AppIcon from './AppIcon.vue'
 
 const props = defineProps<{ preview: AudiencePreview }>()
@@ -21,9 +22,6 @@ const outcomes = {
 }
 const outcome = computed(() => outcomes[props.preview.status])
 const number = (value: number) => value.toLocaleString('en-US')
-const checkedAt = computed(() =>
-  new Date(props.preview.targeting.evaluated_at).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' }),
-)
 </script>
 
 <template>
@@ -59,7 +57,7 @@ const checkedAt = computed(() =>
       <li v-for="(condition, index) in preview.targeting.conditions" :key="index"><AppIcon name="check" />{{ condition }}</li>
     </ul>
     <p class="checked">
-      Counted on <time :datetime="preview.targeting.evaluated_at">{{ checkedAt }}</time>, your local time
+      Counted on <time :datetime="preview.targeting.evaluated_at">{{ dateTime(preview.targeting.evaluated_at) }}</time>, your local time
     </p>
 
     <div v-if="preview.status === 'eligible'" class="next">

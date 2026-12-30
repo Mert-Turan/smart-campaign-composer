@@ -2,7 +2,7 @@
 import AppIcon from './AppIcon.vue'
 
 const steps = ['Audience', 'Content', 'Review & send']
-defineProps<{ current: number }>()
+defineProps<{ current: number; mode: string }>()
 </script>
 
 <template>
@@ -18,7 +18,7 @@ defineProps<{ current: number }>()
         <span v-if="index < current" class="visually-hidden">(done)</span>
       </li>
     </ol>
-    <p class="mode"><AppIcon name="flask" />Mock mode</p>
+    <p class="mode"><template v-if="mode"><AppIcon name="flask" />{{ mode }}</template></p>
   </header>
 </template>
 
@@ -137,7 +137,7 @@ defineProps<{ current: number }>()
     font-size: 12px;
   }
 }
-@media (max-width: 350px) {
+@media (max-width: 389px) {
   .brand {
     font-size: 14px;
     line-height: 1.2;

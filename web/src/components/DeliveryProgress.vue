@@ -2,10 +2,11 @@
 import { computed } from 'vue'
 import type { Campaign, Progress, Tally } from '../lib/campaignApi.ts'
 import { describeReason } from '../lib/failureText.ts'
+import { clock, dateTime } from '../lib/time.ts'
 import AppIcon from './AppIcon.vue'
 
 // Every number is a count of stored delivery results. Nothing here runs on a timer.
-const props = defineProps<{ campaign: Campaign; progress: Progress; lost: boolean }>()
+const props = defineProps<{ campaign: Campaign; progress: Progress; lost: boolean; updatedAt: Date | null }>()
 defineEmits<{ restart: [] }>()
 
 const labels = {
@@ -16,7 +17,7 @@ const labels = {
   completed_with_failures: 'Completed with failures',
 }
 const number = (value: number) => value.toLocaleString('en-US')
-const sum = (key: keyof Tally) => props.progress.sms[key] + props.progress.email[key]
+const sum = (key: Exclude<keyof Tally, 'paused'>) => props.progress.sms[key] + props.progress.email[key]
 const rows = computed(() =>
   (
     [
@@ -30,7 +31,7 @@ const rows = computed(() =>
 )
 const finished = computed(() => sum('total') - sum('pending'))
 const share = computed(() => (sum('total') ? finished.value / sum('total') : 0))
-const approvedAt = computed(() => new Date(props.campaign.approved_at!).toLocaleString('en-GB', { dateStyle: 'medium', timeStyle: 'short' }))
+const paused = computed(() => [props.progress.sms.paused && 'SMS', props.progress.email.paused && 'Email'].filter(Boolean).join(' and '))
 </script>
 
 <template>
@@ -40,6 +41,11 @@ const approvedAt = computed(() => new Date(props.campaign.approved_at!).toLocale
       <p class="state" :class="progress.state">{{ labels[progress.state] }}</p>
     </div>
     <p class="done"><strong>{{ number(finished) }}</strong> of {{ number(sum('total')) }} finished</p>
+    <!-- Only the interruption is announced. The time changes every few seconds. -->
+    <p v-if="sum('pending')" class="live" :class="{ lost }">
+      <span v-if="lost" role="status">Connection lost. Reconnecting.</span>
+      {{ lost ? 'These counts are from' : 'Live, last update' }} <time v-if="updatedAt">{{ clock(updatedAt) }}</time>
+    </p>
     <div class="track" aria-hidden="true"><div :style="{ transform: `scaleX(${share})` }" /></div>
 
     <table>
@@ -65,9 +71,9 @@ const approvedAt = computed(() => new Date(props.campaign.approved_at!).toLocale
         {{ number(outcome.count) }} {{ outcome.status }}: {{ describeReason(outcome.reason) }}
       </li>
     </ul>
-    <p v-if="lost" class="note" role="status">Live updates are interrupted. Delivery continues, and this page reconnects by itself.</p>
+    <p v-if="paused" class="note" role="status">{{ paused }} sending is paused because the provider isn’t taking messages right now. It continues by itself.</p>
     <p class="note">
-      Approved {{ approvedAt }}. Accepted means that the simulated provider took the message, not that a person received it.
+      Approved {{ dateTime(campaign.approved_at!) }}. Accepted means that the simulated provider took the message, not that a person received it.
     </p>
     <button type="button" class="button secondary" @click="$emit('restart')">Start a new campaign</button>
   </div>
@@ -106,6 +112,14 @@ const approvedAt = computed(() => new Date(props.campaign.approved_at!).toLocale
   font-weight: 700;
   line-height: 1.1;
   letter-spacing: -0.02em;
+}
+.live {
+  color: var(--muted);
+  font-size: 14px;
+  font-variant-numeric: tabular-nums;
+}
+.live.lost {
+  color: var(--error);
 }
 .track {
   height: 8px;

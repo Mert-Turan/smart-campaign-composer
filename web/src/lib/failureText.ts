@@ -62,7 +62,7 @@ export function describeContentFailure({ code }: Failure): { title: string; deta
   return byContentCode[code] ?? { title: byCode[code]?.title ?? 'That didn’t work', detail: again }
 }
 
-const unsent = 'Nothing was sent. Wait a moment, then try again.'
+const patience = 'Wait a moment, then try again.'
 
 const byReviewCode: Record<string, { title: string; detail: string }> = {
   content_changed: { title: 'Newer messages were saved', detail: 'You reviewed an older version. Load the newest one and check it before you approve.' },
@@ -71,8 +71,10 @@ const byReviewCode: Record<string, { title: string; detail: string }> = {
   content_missing: { title: 'There are no saved messages yet', detail: 'Go back and generate the drafts.' },
   invalid_content: { title: 'The messages no longer pass our checks', detail: 'Go back, edit them and save again.' },
   campaign_not_found: { title: 'This campaign doesn’t exist', detail: 'Check the address, or start with a new brief.' },
-  // The approval may have succeeded, so this must not claim that nothing was sent.
-  network: { title: 'The server didn’t answer', detail: 'We don’t know if your last step went through. Try again: approving twice never sends a message twice.' },
+  network: { title: 'The server didn’t answer', detail: 'Check your connection, then try again.' },
+  // The approval may have been stored, so neither text claims that nothing was sent.
+  approval_unconfirmed: { title: 'We couldn’t confirm your approval', detail: 'The campaign isn’t marked as approved so far. You can approve it again. Nobody gets a message twice.' },
+  approval_unknown: { title: 'We don’t know yet if your approval went through', detail: 'The server can’t be reached, and sending may have started. Check again when you’re back online.' },
 }
 
 /** For opening, refreshing and approving a stored campaign. */
@@ -83,7 +85,7 @@ export function describeReviewFailure({ code, changes }: Failure): { title: stri
       detail: `${changes ? describeChanges(changes) : 'It was updated in the meantime.'} Nothing was sent. Update the audience and check the new numbers.`,
     }
   }
-  return byReviewCode[code] ?? { title: byCode[code]?.title ?? 'That didn’t work', detail: unsent }
+  return byReviewCode[code] ?? { title: byCode[code]?.title ?? 'That didn’t work', detail: patience }
 }
 
 function describeChanges({ left_segment: left, consent_withdrawn: withdrawn, name_changed: renamed }: AudienceChanges): string {
@@ -101,8 +103,10 @@ const reasons: Record<string, string> = {
   purchased: 'the customer bought something',
   cart_unavailable: 'the cart is empty or unknown',
   provider_rejected: 'the provider refused the message',
-  retries_exhausted: 'the provider could not be reached or did not answer',
+  retries_exhausted: 'the provider never gave a clear answer',
   provider_unreachable: 'the provider did not confirm or deny it',
+  expired: 'it could not be sent within a day',
+  idempotency_conflict: 'the provider has a different message under the same key',
 }
 
 export const describeReason = (reason: string) => reasons[reason] ?? 'no reason was recorded'

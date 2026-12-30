@@ -51,7 +51,7 @@ export interface Problem {
 export type PreviewOutcome = { ok: true; preview: AudiencePreview } | { ok: false; failure: Failure }
 
 // The backend gives up after 15 seconds.
-const TIMEOUT_MS = 20_000
+const TIMEOUT_MS = 35_000 // the backend gives up after 30 seconds
 
 /** Never throws. An aborted request resolves to a failure, which the caller ignores. */
 export async function previewAudience(brief: string, signal: AbortSignal): Promise<PreviewOutcome> {

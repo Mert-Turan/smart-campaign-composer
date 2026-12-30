@@ -1,10 +1,10 @@
 import assert from 'node:assert/strict'
 import { afterEach, mock, test } from 'node:test'
-import { approveCampaign, isCampaign, loadCampaign, type Campaign, type CampaignOutcome, type Progress } from '../src/lib/campaignApi.ts'
+import { approveCampaign, followProgress, isCampaign, loadCampaign, type Campaign, type CampaignOutcome, type Progress } from '../src/lib/campaignApi.ts'
 import { describeReason, describeReviewFailure } from '../src/lib/failureText.ts'
 import { useCampaign } from '../src/lib/useCampaign.ts'
 
-const tally = (values = {}) => ({ total: 2, pending: 2, accepted: 0, skipped: 0, failed: 0, unknown: 0, ...values })
+const tally = (values = {}) => ({ total: 2, pending: 2, accepted: 0, skipped: 0, failed: 0, unknown: 0, paused: false, ...values })
 const progress = (state = 'queued', values = {}): Progress => ({ state: state as Progress['state'], sms: tally(values), email: tally(values), outcomes: [] })
 const draft: Campaign = {
   campaign_id: 'c1',
@@ -64,7 +64,7 @@ test('an approval names only what was reviewed', async () => {
 
 function setup() {
   const calls: { name: string; args: unknown[]; answer: (outcome: CampaignOutcome) => Promise<void> }[] = []
-  const followed: { progress: (p: Progress) => void; lost: () => void; stopped: boolean }[] = []
+  const followed: { progress: (p: Progress) => void; alive: () => void; lost: () => void; stopped: boolean }[] = []
   const track = (name: string) => (...args: unknown[]) =>
     new Promise<CampaignOutcome>((resolve) => {
       calls.push({ name, args: args.slice(0, -1), answer: async (outcome) => { resolve(outcome); await new Promise(setImmediate) } })
@@ -73,8 +73,9 @@ function setup() {
     loadCampaign: track('load'),
     approveCampaign: track('approve'),
     refreshAudience: track('refresh'),
-    followProgress: (_id, progress, lost) => {
-      const entry = { progress, lost, stopped: false }
+    pause: async () => {},
+    followProgress: (_id, { onProgress, onAlive, onLost }) => {
+      const entry = { progress: onProgress, alive: onAlive, lost: onLost, stopped: false }
       followed.push(entry)
       return () => { entry.stopped = true }
     },
@@ -98,6 +99,7 @@ test('approves once and follows the stored results', async () => {
 
   followed[0].lost()
   assert.equal(state.lost.value, true)
+  followed[0].alive()
   followed[0].progress(progress('completed', { pending: 0, accepted: 2 }))
   assert.deepEqual([state.lost.value, state.campaign.value?.state, state.campaign.value?.progress?.sms.accepted], [false, 'completed', 2])
   state.clear()
@@ -133,7 +135,111 @@ test('a refused approval loads what changed and does not approve by itself', asy
   assert.equal(state.campaign.value, null) // too late
 })
 
+test('an approval without a clear answer is looked up, never repeated', async () => {
+  const start = async () => {
+    const parts = setup()
+    void parts.state.open('c1')
+    await parts.calls[0].answer(ok(draft))
+    void parts.state.approve()
+    return parts
+  }
+  for (const code of ['network', 'service_unavailable', 'unexpected_response', 'campaign_unavailable']) {
+    const { calls, state } = await start()
+    await calls[1].answer(no({ code }))
+    assert.deepEqual([state.busy.value, calls[2].name, calls[2].args], ['checking', 'load', ['c1']])
+    await calls[2].answer(ok(approved))
+    assert.deepEqual([state.campaign.value, state.failure.value, state.busy.value], [approved, null, null])
+  }
+
+  // The answer was slow, and the campaign is approved only at the second look.
+  let { calls, state } = await start()
+  await calls[1].answer(no({ code: 'network' }))
+  await calls[2].answer(ok(draft))
+  await calls[3].answer(ok(approved))
+  assert.equal(state.campaign.value, approved)
+
+  ;({ calls, state } = await start())
+  await calls[1].answer(no({ code: 'network' }))
+  for (const i of [2, 3, 4]) await calls[i].answer(ok(draft))
+  assert.deepEqual([state.failure.value?.code, state.campaign.value], ['approval_unconfirmed', draft])
+
+  // Somebody saved meanwhile: this must not become what the next click approves.
+  ;({ calls, state } = await start())
+  await calls[1].answer(no({ code: 'network' }))
+  await calls[2].answer(ok({ ...draft, content: { ...draft.content!, revision: 3 } }))
+  assert.deepEqual([state.failure.value?.code, state.campaign.value?.content?.revision], ['content_changed', 2])
+
+  ;({ calls, state } = await start())
+  await calls[1].answer(no({ code: 'network' }))
+  for (const i of [2, 3, 4]) await calls[i].answer(no({ code: 'network' }))
+  assert.equal(state.failure.value?.code, 'approval_unknown')
+  void state.recover()
+  await new Promise(setImmediate)
+  assert.deepEqual([calls[5].name, state.busy.value], ['load', 'checking'])
+  await calls[5].answer(ok(approved))
+  assert.equal(state.campaign.value, approved)
+  assert.equal(calls.filter((c) => c.name === 'approve').length, 1)
+
+  // A definite refusal needs no lookup.
+  ;({ calls, state } = await start())
+  await calls[1].answer(no({ code: 'audience_empty' }))
+  assert.deepEqual([calls.length, state.failure.value?.code], [2, 'audience_empty'])
+})
+
+/** Stands in for the browser's EventSource. */
+class FakeSource extends EventTarget {
+  static CLOSED = 2
+  static all: FakeSource[] = []
+  readyState = 1
+  constructor() {
+    super()
+    FakeSource.all.push(this)
+  }
+  close() {
+    this.readyState = 2
+  }
+  send(name: string, data?: unknown) {
+    this.dispatchEvent(new MessageEvent(name, { data: JSON.stringify(data) }))
+  }
+}
+
+test('notices a silent connection and keeps exactly one open', () => {
+  mock.timers.enable({ apis: ['setTimeout'] })
+  Object.assign(globalThis, { EventSource: FakeSource })
+  FakeSource.all = []
+  const seen: string[] = []
+  const stop = followProgress('c1', { onProgress: (p) => seen.push(p.state), onAlive: () => seen.push('alive'), onLost: () => seen.push('lost') })
+  const open = () => FakeSource.all.filter((s) => s.readyState !== 2).length
+  FakeSource.all[0].send('progress', progress('sending'))
+  mock.timers.tick(10_000)
+  FakeSource.all[0].send('ping', {})
+  mock.timers.tick(10_000)
+  assert.deepEqual([seen, FakeSource.all.length], [['alive', 'sending', 'alive'], 1])
+  mock.timers.tick(2_000) // 12 seconds without a sign of life
+  assert.deepEqual([seen.at(-1), FakeSource.all.length, open()], ['lost', 2, 1])
+
+  FakeSource.all[1].close() // an HTTP error
+  FakeSource.all[1].dispatchEvent(new Event('error'))
+  mock.timers.tick(3_000)
+  assert.deepEqual([FakeSource.all.length, open()], [3, 1])
+  FakeSource.all[2].send('progress', { state: 'sending' }) // not usable, so not counted as heard
+  assert.equal(seen.at(-1), 'lost')
+  FakeSource.all[2].send('progress', progress('completed', { pending: 0, accepted: 2 }))
+  mock.timers.tick(60_000)
+  assert.deepEqual([seen.at(-1), FakeSource.all.length, open()], ['completed', 3, 0])
+  stop()
+
+  const again = followProgress('c1', { onProgress: () => {}, onAlive: () => {}, onLost: () => {} })
+  again()
+  mock.timers.tick(60_000)
+  assert.deepEqual([FakeSource.all.length, open()], [4, 0])
+  mock.timers.reset()
+})
+
 test('never claims that nothing was sent when that is unknown', () => {
-  assert.doesNotMatch(describeReviewFailure({ code: 'network' }).detail, /Nothing was sent/)
+  for (const code of ['network', 'service_unavailable', 'unexpected_response', 'campaign_unavailable', 'approval_unconfirmed', 'approval_unknown', 'new']) {
+    const { title, detail } = describeReviewFailure({ code })
+    assert.doesNotMatch(title + detail, /nothing was sent/i)
+  }
   assert.ok(describeReviewFailure({ code: 'new', message: 'pq: secret' }).detail && describeReason('new'))
 })
