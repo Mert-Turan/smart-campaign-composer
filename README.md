@@ -2,7 +2,7 @@
 
 A marketer describes a campaign, reviews the audience and drafts, approves once and follows delivery. Only synthetic customers and a mock provider are used.
 
-**Current state:** a brief becomes a validated audience preview, then streamed SMS and email drafts that can be edited and saved. The marketer reviews and approves one version, and a worker sends it to a mock provider while the page shows the stored results. A mock model writes the drafts. Live Claude calls are not implemented yet.
+**Current state:** a brief becomes a validated audience preview, then streamed SMS and email drafts that can be edited and saved. The marketer reviews and approves one version, and a worker sends it to a mock provider while the page shows the stored results. A mock model writes the drafts unless an API key is configured. The Claude adapter is tested only against a local fake of the API. **It has not made a live call yet.**
 
 ## Run
 
@@ -20,9 +20,15 @@ Write a brief or choose **Use example brief**, then **Analyze audience**. The pa
 
 **Continue to content** streams the drafts. They are read-only while they are written and are kept only when the complete draft passes validation. Then edit them, switch the preview between the versions with and without a name, try another example name and **Save changes**. Going back to the audience keeps the drafts. Editing the brief discards them, and asks first if you changed them. The first name is a fixed token in the greeting, so typing around it cannot break it.
 
-**Continue to review** shows the saved version, both variants with their customer counts, the audience and the rules. **Approve & send 4 messages** creates the deliveries, and the page follows them. The address `/campaigns/<id>` reopens a campaign after a reload, before and after approval.
+**Continue to review** shows the saved version, both variants with their customer counts, the audience and the rules. **Approve & send 4 messages** creates the deliveries, and the page follows them. Every step has its own address: `/campaigns/<id>/audience`, `/content`, `/review` and `/delivery`. Back, Forward, reload and direct links work, and `/campaigns/<id>` opens the step where work continues. An address only shows what is stored. It never creates, generates or approves anything. An approved campaign always opens in delivery. Unsaved edits stay while you move within a campaign, and the page asks before it drops them.
 
-The page always says "Mock mode", because the mock is the only model so far.
+If the answer to an approval is lost, the page looks up whether the campaign was approved instead of guessing. The header says "Mock mode" or "Live model".
+
+### Use Claude (optional)
+
+Put `ANTHROPIC_API_KEY` in `.env` or the environment and start the stack again. Both model calls then go to the Claude API, which receives the brief and is billed to the key's owner. A key that is already exported in your shell counts too. `ANTHROPIC_MODEL` replaces the default `claude-opus-5-6`, which requires 30-day data retention. Without a key nothing leaves your machine. Only the `api` container gets the key.
+
+Claude's answers pass the same validation as the mock's. If a live call fails, the page says so. It never falls back to the mock. Claude gets the brief for the first call, then only the language, discount and style wishes for the second. It never gets customers, names or counts and has no tools.
 
 ## Test
 
@@ -32,7 +38,13 @@ make test
 
 This builds a separate `smart-campaign-test` project with an in-memory database and no published ports, runs the checks in containers, removes the project and exits non-zero on failure.
 
-Without Make, for example on Windows, run these in order. The third command's exit code is the test result. The last command must succeed too.
+| Command | Runs |
+| --- | --- |
+| `make test` | Go vet, unit, PostgreSQL, evaluation and stack tests, plus the frontend unit tests |
+| `make test-browser` | The page in Chromium: addresses, reload, unsaved edits, lost approval answers, lost progress, accessibility, phone width. Not part of `make test` because its image adds about 450 MB. |
+| `make measure` | Send rates with 1 to 6 workers, normal, with slow or failing answers and with stalls. About five minutes. |
+
+All three use the same isolated project, so run one at a time. Without Make, for example on Windows, run these in order. The third command's exit code is the test result. The last command must succeed too.
 
 ```sh
 docker compose -p smart-campaign-test -f compose.yaml -f compose.test.yaml down -v --remove-orphans
@@ -58,7 +70,7 @@ The response holds the interpreted conditions, the offer, counts and any tone or
 | 200 | Valid brief, including an empty audience |
 | 400, 413 | Malformed or oversized request |
 | 422 | The brief needs a revision: `ambiguous_targeting`, `unsupported_criteria` or `invalid_discount` |
-| 502 | The model failed, broke its contract or contradicted the brief |
+| 502 | The model failed or did not answer within 30 seconds, broke its contract or contradicted the brief |
 | 503 | The audience query failed |
 
 ### Supported mock briefs
@@ -123,7 +135,9 @@ curl -N http://localhost:8088/api/campaigns/$ID/events
 | `GET /api/campaigns/{id}` | State, brief, targeting, offer, counts, latest revision with assignments, and progress. No customer data and no model call. |
 | `POST .../approval` | Approves exactly this revision and audience. Repeating it returns the same result. |
 | `POST .../audience` with `{"audience_version"}` | Evaluates the stored rule again after the audience changed. The result needs a new review. |
-| `GET .../events` | `progress` events with counts from stored results. Each one is complete, so reconnecting loses nothing. |
+| `GET .../events` | `progress` events with counts from stored results. Each one is complete, so reconnecting loses nothing. A `ping` every five seconds lets the page notice a silent connection. |
+
+The review shows when the audience was counted. If that was more than 15 minutes ago, approval also checks that everybody is still inside the time window. Cart, purchases, city, names and consent are always checked.
 
 Approval answers 409 with `content_changed`, `audience_changed`, `audience_empty`, `content_missing` or `campaign_approved` and then changes nothing.
 
@@ -134,23 +148,48 @@ A campaign is `draft` until approved, then `queued`, `sending`, `completed` or `
 | `pending` | Waiting, in progress or waiting for a retry |
 | `accepted` | The provider took the message. It does not mean that a person received it. |
 | `skipped` | Nothing was sent: consent withdrawn, purchase, empty or unknown cart, or customer deleted |
-| `failed` | The provider certainly did not accept it, and the attempts are used up or it refused the message |
+| `failed` | The provider certainly did not accept it: it refused the message, or nothing could be sent for 24 hours |
 | `unknown` | A request may have been accepted, but nobody could confirm it and sending again was not allowed |
 
 To watch a withdrawal take effect, hold SMS back, approve in the browser, withdraw and release:
 
 ```sh
 db() { docker compose exec -T postgres psql -U campaign -d campaign -c "$1"; }
-db "UPDATE channel_pacing SET next_at = now() + interval '1 hour' WHERE channel = 'sms'"
+db "UPDATE channel_pacing SET paused_until = now() + interval '1 hour' WHERE channel = 'sms'"
 # approve the example campaign in the browser, then:
 db "UPDATE customers SET sms_consent = false WHERE id = 6"
-db "UPDATE channel_pacing SET next_at = now()"
+db "UPDATE channel_pacing SET paused_until = now()"
 db "SELECT customer_id, channel, status, reason, attempts FROM deliveries ORDER BY created_at DESC, customer_id LIMIT 4"
 db "SELECT recipient, channel, accepted_at FROM provider.acceptances ORDER BY accepted_at DESC LIMIT 4"
 db "UPDATE customers SET sms_consent = true WHERE id = 6"
 ```
 
 The page ends with 3 accepted and 1 skipped.
+
+### Failures and retries
+
+| The provider | What happens |
+| --- | --- |
+| 429 | The whole channel pauses for `Retry-After`, in seconds or as a date, at most one hour. Costs the message no retry. |
+| 503, no connection, timeout, 401, 403, 404 | The channel pauses, starting at one second and doubling up to a minute. Then one request tests it. |
+| 500 and other unclear answers | This message backs off. It has 10 such retries. Three bad answers in a row pause the channel. |
+| 400, 413, 415, 422 | Final: `failed`. |
+| 409, the key belongs to another message | Final: `unknown`, never sent again. |
+
+SMS and email pause independently. After any answer that leaves the result open, the worker asks the provider by key before it sends again. "Not found" counts only 10 seconds after the request.
+
+To see it, start the stack with failure simulation, which is off by default, and set rules before you approve:
+
+```sh
+PROVIDER_SIMULATION=on docker compose up --build -d
+simulate() { docker compose exec -T mock-provider wget -qO- --post-data "$1" http://127.0.0.1:8080/simulation; }
+simulate '[{"on":"send","channel":"sms","times":1,"status":429,"retry_after":"20"}]'  # SMS waits 20 seconds, email continues
+simulate '[{"on":"send","times":1,"drop":"after"}]'  # accepted, but the answer is lost
+simulate '[{"on":"send","status":503}]'              # an outage, until the next line
+simulate '[]'
+```
+
+Rules apply in order and by count, never at random. Fields: `on` (`send` or `lookup`), `channel`, `times` (0 means until replaced), `status`, `retry_after`, `delay_ms` and `drop` (`before` or `after` acceptance).
 
 ## Services
 
@@ -163,6 +202,8 @@ The page ends with 3 accepted and 1 skipped.
 | `migrate` | Applies migrations and seed data on each start, then exits. |
 | `postgres` | PostgreSQL 17 with a named volume. |
 
+A service that crashes is started again. One that you stop stays stopped, and `migrate` never repeats a failure.
+
 The seed contains the six fixtures from [PLAN.md](PLAN.md), with timestamps relative to the moment each row is first inserted. Existing rows are never overwritten, so a kept database ages: customers leave the 30-day window about 20 days after seeding. To start with fresh dates, `docker compose down -v` deletes the database, including any changes.
 
 See [DECISIONS.md](DECISIONS.md) for design choices and [REQUIREMENTS.md](REQUIREMENTS.md) for the checklist.
@@ -171,17 +212,19 @@ See [DECISIONS.md](DECISIONS.md) for design choices and [REQUIREMENTS.md](REQUIR
 
 - The offer check on drafts knows digits and a short list of phrases. It does not notice an offer described in other words, such as "buy one get one", or a claim such as free shipping. The marketer must read the drafts.
 - Anyone who knows a campaign's address can open and approve it. There are no accounts. Stored campaigns are never deleted.
-- A draft can be approved long after its preview. The 30 days still count from the preview, while cart, purchases, names and consent are checked again.
+- For 15 minutes after the count, somebody whose cart addition has just left the time window can still get the message.
 - A withdrawal during the milliseconds between the last check and the provider's receipt comes too late. A request cannot be recalled.
-- Retries are basic: five attempts, 2 to 16 seconds apart. `Retry-After` is not read yet, and the mock provider does not simulate failures, delays or 429 yet. Tests inject them.
+- A message that could not be sent for 24 hours ends as `failed`. Both this and the retry limits are constants, not settings.
 - `unknown` results are not looked up again later, and there is no manual retry.
-- The rate limit controls when requests leave. Arrival times were measured on one machine and are not guaranteed on a real network.
+- The rate limit controls when requests leave, at about 72 per second and channel. A slow provider lowers this, because at most 10 requests per channel are open: 40 per second at 250 ms, however many workers run. Arrival times were measured on one machine and are not guaranteed: a network that holds requests for a long time could release them together.
+- Claude's accuracy, latency and cost are unmeasured. Whether the API accepts our two schemas is checked against its documentation, not against the API.
+- A few thousand seeded customers are still missing. The seed has six.
 - There are no metrics yet.
 - New drafts replace all messages. Rewriting only the SMS or the email is not possible yet.
 - Only the cart reminder segment is supported. One city, one window and both channels are always required.
 - The discount, city and window must be written explicitly, with digits. "Yüzde otuz" and "last month" are rejected.
-- The backend compares city, window and discount with the brief and checks for a few critical contradictions, such as customers who purchased, an excluded city or a VIP criterion. This is a short word list, not language understanding. If a future live model ignored "students" or "WhatsApp", these checks would not notice. The marketer must review the listed conditions.
+- The backend compares city, window and discount with the brief and checks for a few critical contradictions, such as customers who purchased, an excluded city or a VIP criterion. This is a short word list, not language understanding. If a live model ignored "students" or "WhatsApp", these checks would not notice. The marketer must review the listed conditions.
 - A dash directly before a percentage is read as a minus sign, so `sale - 10% off` is rejected. Use a comma instead.
 - The same checks can reject a harmless brief, for example one that mentions "160 characters", a "premium" tone or only one channel name, as in "keep the SMS short".
-- Building the web image runs the frontend unit tests (character counting, response validation, stale requests). `make test` checks the page over HTTP but does not run a browser yet.
+- Building the web image runs the frontend unit tests (character counting, response validation, stale requests). `make test` checks the page over HTTP. Only `make test-browser` runs a browser, and CI does not run it yet.
 - Database credentials are fixed for local use. PostgreSQL is not published to the host.

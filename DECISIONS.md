@@ -27,6 +27,10 @@ A combined request could reduce latency and repeated input tokens. Two stages en
 
 **Streaming** — The model streams the JSON contract itself, and Go reads field text out of the unfinished document. An adapter for a real model therefore only forwards bytes. Text stays provisional until the complete document passes the strict decoder and the same checks as an edit. The browser reads the stream with `fetch`: `EventSource` cannot POST and reconnects by itself, which would start another generation. A new generation cancels the previous one for that campaign, so a retry never waits for an abandoned request. That registry is per API process. Across processes the revision number still protects the result.
 
+**Claude adapter** — The official Go SDK, used by the same two interfaces as the mock. It returns raw JSON, and everything after that is shared. The alternative, plain HTTP, avoids 16 indirect modules but means writing the event stream and retry rules ourselves. A key selects it, and there is no fallback to the mock: made-up drafts must not look like Claude's. The SDK's automatic search for credentials and settings is switched off, so only the documented variables decide where a brief goes. Structured outputs enforce the shape, Go still checks it. The SDK repeats a request that was refused at the start up to twice, so one model call can be three HTTP requests. Only `end_turn` counts as an answer, so cut off, refused and schema-violating ones are discarded. Logs contain status, error type and request ID, never the brief or the key. The API's optional fallback to another Claude model after a refusal is not used: it is a beta feature, and the page would not show that another model wrote the text.
+
+**One bug the fake API caught** — The schema first asked for `null` in the unused half of the answer. Our decoder refuses nulls, so every live brief would have failed. The schema now has two alternative forms. Tests send complete fake API responses through the adapter, the validation and the database. They cannot show that the real API accepts the schemas or that Claude reads briefs well.
+
 **Semantic checks** — Equal values are not enough: a model can return the standard rule for customers who did purchase. The backend therefore asks a few questions of the brief itself. Is a cart mentioned? Is the purchase negated? Does each window sit with the cart addition rather than the purchase? Is the city excluded? Is there a number nobody explained, or a listed unsupported criterion? A failure returns 422 before any query. Alternatives: a second model call adds cost and can repeat the same mistake, model-quoted evidence enlarges the contract and still trusts the model, and reusing the mock's closed vocabulary would block most natural wording. The word lists in `semantics.go` are deliberately short, so unlisted criteria pass and some harmless wording is blocked. The checks reduce risk and do not guarantee understanding.
 
 **Channels** — Campaigns always use SMS and email. This is an MVP product choice, not a case requirement. If a brief names a channel, every channel name must belong to an un-negated "SMS and email" pair, otherwise the backend returns 422 whatever the model says. The alternative, a list of restrictive words such as "only", would miss any phrasing not on the list. The cost is that harmless mentions of one channel are refused too.
@@ -40,6 +44,10 @@ A combined request could reduce latency and repeated input tokens. Two stages en
 **Discount** — Any value above 0% up to 100%, with at most two decimal places, held as integer basis points and written in JSON as a percentage (`12.5`). The earlier 1–90 whole-number limit had no basis in the case. More decimals are refused, never rounded. A minus sign anywhere on the percentage is refused, and so is a dash that could be one.
 
 **Window** — 1 to 365 days is an MVP product choice, not a case requirement. It also keeps the duration far from overflow.
+
+**Addresses** — Each step has an address, handled with the browser's History API in two small files. A router library would add a dependency for five addresses and would not know our rules: an address may only load, an approved campaign always leads to delivery, and unsaved edits are protected. Entries are numbered, so a refused Back can be undone in the right direction.
+
+**A lost approval answer** — A timeout or 502 does not say whether the campaign was approved. The page reads the campaign up to three times within four seconds and then shows what is stored, or that it could not find out. Approving again is always safe.
 
 ## D3 · Audience and personalization · R03, R05–R08
 
@@ -61,7 +69,9 @@ Edits invalidate the preview. At approval recheck current audience membership, n
 
 **Snapshot** — The audience query now reads names together with consent and cart in one statement, and the snapshot is written from those rows. Before, names were read a second time, so a deletion or rename in between made the stored audience differ from the counted one. One statement needs no stronger isolation level.
 
-**Freshness at approval** — Every reviewed person is compared with current data: city, window, cart, purchases, consent on the reviewed channels and name. Any difference refuses the approval with counts per kind, and the marketer refreshes and reviews again. The window stays anchored at the preview's T. A purchase after T disqualifies even if the cart was refilled. People and channels that became eligible are ignored: they were not reviewed, so they get nothing, and in a live shop they would block every approval. A refresh replaces the snapshot and increases `audience_version`, which approval must name. A new campaign per refresh was rejected, because the old one could then be approved as well.
+**Freshness at approval** — Every reviewed person is compared with current data: city, window, cart, purchases, consent on the reviewed channels and name. Any difference refuses the approval with counts per kind, and the marketer refreshes and reviews again. A purchase after T disqualifies even if the cart was refilled. People and channels that became eligible are ignored: they were not reviewed, so they get nothing, and in a live shop they would block every approval. A refresh replaces the snapshot and increases `audience_version`, which approval must name. A new campaign per refresh was rejected, because the old one could then be approved as well.
+
+**How long the window stands** — For 15 minutes after the count the window stays at the preview's T. After that, approval moves it to now, so a tab left open for days cannot reach people who left the window long ago. Checking against now every time looks stricter but fails in practice: if 5,000 people are spread over a 7-day window, one leaves about every two minutes, and every review could already be outdated. A flat expiry would send the marketer back even if nobody changed. The review shows the time of the count. The 15 minutes are a product choice.
 
 **Offer in copy** — Every percentage must equal the validated one, and both bodies must state it. A dash between spaces counts as punctuation here, unlike in a brief. Amounts of money, "up to" and percentages in words are refused. A short list again: it reduces risk and does not replace the review.
 
@@ -83,11 +93,13 @@ Claim due work with FOR UPDATE SKIP LOCKED and a short transaction. Store an exp
 
 **Result, queue** — A claim sets a new token and moves `available_at` 30 seconds ahead. That one column is both lease end and retry time, so one partial index serves the queue and abandoned work needs no cleanup job. Results are recorded only with the current token. A result that arrives after expiry but before another claim is kept, because it is still true. In a manual run with 2,400 deliveries, killing one of two workers and the provider left one acceptance per delivery.
 
+**Restart after a crash** — Long-running services use `restart: on-failure`. `always` would bring back what somebody stopped. `migrate` has no policy, because repeating a failed migration hides the error, and the test project disables restarts so that a crash fails the run.
+
 ## D5 · Pace dispatch in PostgreSQL and verify rolling windows · R09, R11
 
-The ceiling is 100 attempts per channel in every half-open second [t, t + 1s), across campaigns, workers and retries. Start at approximately 90 attempts/s per channel, using a minimum gap of 11,112 microseconds between grants. This sacrifices peak throughput for spacing. It is a tuning choice, not a hard arrival guarantee.
+The ceiling is 100 attempts per channel in every half-open second [t, t + 1s), across campaigns, workers and retries. Slots are 12.5 ms apart, which allows 80 per second. The rest is a reserve for requests that are held up and then arrive together.
 
-Keep one next-eligible timestamp per channel. In a short transaction lock that row, read clock_timestamp() after acquiring the lock and grant only when due. Advance from current time, never from an overdue timestamp. Otherwise release the lock and wait outside the transaction. Never build up catch-up credits or reserve a batch of future permits. Recheck freshness, lease and eligibility just before HTTP. Discard stale grants and reacquire. Fail closed when coordination is unavailable.
+Keep one next-eligible timestamp per channel. In a short transaction lock that row, read clock_timestamp() after acquiring the lock and take a slot only when due. Advance from current time, never from an overdue timestamp. Never build up catch-up credits or reserve future slots. Fail closed when coordination is unavailable.
 
 A sliding-window log permits bursts and requires atomic count-and-insert plus cleanup. A per-worker limiter multiplies capacity. Redis would add another service without fixing a pause between a grant and HTTP. Pacing simplifies coordination but lock contention may reduce throughput. A worker can still stall after its final check, and network jitter can bunch arrivals.
 
@@ -95,7 +107,32 @@ A sliding-window log permits bursts and requires atomic count-and-insert plus cl
 
 [PostgreSQL row locking](https://www.postgresql.org/docs/current/sql-select.html#SQL-FOR-UPDATE-SHARE) · [PostgreSQL time functions](https://www.postgresql.org/docs/current/functions-datetime.html#FUNCTIONS-DATETIME-CURRENT)
 
-**Result** — Implemented as described. A permit older than 100 ms is discarded, and at most four requests per channel are open in each worker, which bounds a bunch after a pause. With two workers and 252 messages per channel, `make test` measures dispatch and arrival separately. The highest count in any second was between 71 and 80 in several runs. The spacing is 11.1 ms plus the time to take the lock, so throughput stays below the 90 per second target. Not tested yet: a worker paused between permit and request, network jitter, more than two workers and retries under load.
+**First version and what was wrong** — It allowed 90 per second, took the permit and made the final check in two steps, and let each worker open four requests. An earlier note here said that this "bounds a bunch after a pause" and reported peaks of 71 to 80. That covered two workers on a healthy network only. The limit grew with every worker: six workers and a provider that stalled for 400 ms produced 106 arrivals in one second, and three workers after a 21-second stall 134.
+
+**Result** — Two changes. First, slot, final check and attempt mark are one transaction, so no permit exists that a paused worker could use later. What remains is the gap between commit and HTTP start. A slot older than 100 ms is given back and nothing is sent. Second, at most 10 requests per channel are open over all workers, counted in the same transaction. Ten held requests plus 81 slots in a second stay below 100 with any number of workers.
+
+`make measure` counts slots, HTTP starts and arrivals separately, for both channels at once. The table shows the highest value of either channel in one complete run with 1, 3, 5 and 6 workers each. The limit is 100. Every run ended with one acceptance per delivery, no duplicate and no unexpected answer.
+
+| Highest count in any second | Slots | HTTP starts | Arrivals | Retry POSTs per run |
+| --- | --- | --- | --- | --- |
+| Steady, two campaigns | 73 | 73 | 73 | 0 |
+| 100 ms before the provider processes | 74 | 74 | 74 | 0 |
+| 100 ms between acceptance and answer | 73 | 74 | 74 | 0 |
+| Accepted, but every fifth answer is a 500 | 73 | 73 | 73 | 0, a lookup finds the message |
+| Every fifth message refused once with a 500 | 74 | 74 | 74 | 161 |
+| 400 ms stall every 1.5 s | 73 | 74 | 82 | 0 |
+| 21 s stall, longer than the HTTP timeout | 75 | 75 | 75 | 16 to 21 |
+| 60 s stall | 74 | 74 | 80 | 6 to 15 |
+
+An earlier run of the 60 s stall reached 83 arrivals. `make test` repeats six short versions with three workers and applies the same checks. Real throughput is about 72 per second, because taking the lock adds to the 12.5 ms.
+
+**The price** — With 10 open requests, a channel sends at most 10 per response time: 80 per second up to 125 ms, 40 at 250 ms, 10 at one second. More workers do not change that. They only add resilience. Before, they added throughput and broke the limit. A longer queue was preferred, because the limit is a requirement and speed is not.
+
+**The first measurement was wrong** — Two scenarios did not test what their names said. The 100 ms hook passed each request to the provider twice. The body was used up by then, so the worker got a 422 and all 808 deliveries per run ended as failed, while a special case skipped the check that would have shown it. "Every fifth request fails and is retried" accepted the message before the 500, so a lookup resolved it and no retry was ever sent. Now every scenario must end with one acceptance per delivery and state the answers and requests it expects, no scenario has its own exceptions for that, and requests are counted by key whatever became of them. A test hook that passes a request on twice fails the test.
+
+**Failure rate** — Every fifth message is refused once with a 500, by count. Three bad answers in a row would pause the channel and lower the rate, which would make the measurement easier. The worker keeps its own settings in `make measure`, so a retry comes at least 10 seconds after the refusal. The second campaign falls due in that time, because retries queue behind work that was due earlier. `make test` uses shorter waits.
+
+**What this does not prove** — Arrival cannot be guaranteed by a sender. A request that timed out here may still be on its way, and during a long stall about one more per minute joins it. All measurements ran on one machine. A worker that is frozen between the 100 ms check and the system call can send late. That is at most the 10 open requests.
 
 ## D6 · Resolve uncertain outcomes by delivery key · R08–R12
 
@@ -103,19 +140,29 @@ Persist a stable key and immutable payload per logical delivery. The mock provid
 
 | Situation | Action |
 | --- | --- |
-| Definitive rejection before acceptance | Retry only transient failures. Honor Retry-After in seconds or HTTP-date form. For invalid headers use bounded exponential backoff with jitter. |
-| Timeout, lost response or crash after dispatch | Look up the key. Record an existing acceptance. If still eligible and within retry budget, retry only with the same key and payload. |
-| Consent withdrawn or cart disqualified | Stop new sends. Mark skipped only if no prior attempt could have succeeded. Reconcile earlier uncertain attempts by status lookup. |
-| Retries exhausted | Record failed only for definitive failure. Keep unresolved outcomes unknown and allow later reconciliation. |
+| Refused as invalid: 400, 413, 415, 422 | Final. Failed, unless an earlier attempt is unresolved. |
+| Not taken: 429, 401, 403, 404, no connection | Pause the channel. Costs the delivery nothing. Honor Retry-After on 429 and 503, in seconds or HTTP-date form. |
+| Unclear: timeout, lost response, 5xx, crash after dispatch | Look up the key first. Record an existing acceptance. If still eligible and within the budget, repeat with the same key and payload. |
+| 409, other content under this key | Final and unknown. Repeating cannot help, and nobody can say what the customer got. |
+| Consent withdrawn or cart disqualified | Stop new sends. Skipped only if no earlier attempt could have succeeded. Otherwise only lookups. |
+| Budget used up | Failed only for a definite failure. Unresolved outcomes stay unknown. |
 
 A missing key during an in-flight request does not establish rejection. Without provider-side deduplication, retrying an ambiguous attempt can duplicate a message. Without lookup, the final state may remain unknown. Include unknown in dashboard totals and metrics without personal labels.
 
 **Check** — Accept and drop the response, then revoke consent before retry. Expect no additional send, an accepted result if lookup confirms it, and unknown if lookup is inconclusive. Also verify a worker crash, a permanent rejection and both Retry-After formats.
 
-**Result** — The delivery ID is the key. Just before a request, one statement checks the lease, permit, consent and cart, and marks the delivery as uncertain. Only a definite answer clears the mark. A worker that finds it, after a timeout or a crash, first asks the provider by key. If the message was accepted, that is recorded, even if consent was withdrawn since. If not, the same request may be sent again only when the customer still qualifies. Otherwise the lookup repeats for two minutes and the result becomes unknown. The provider stores the acceptance under a primary key before it answers, so even a wrong decision here could not produce a second acceptance.
+**Result** — The delivery ID is the key. Just before a request, one transaction takes the slot, checks lease, consent and cart, and marks the delivery as uncertain. Only a definite answer clears the mark. A worker that finds it, after a timeout or a crash, first asks the provider by key. If the message was accepted, that is recorded, even if consent was withdrawn since. If not, the same request may be sent again only when the customer still qualifies. Otherwise the lookup repeats and the result finally becomes unknown (see below). The provider stores the acceptance under a primary key before it answers, so even a wrong decision here could not produce a second acceptance.
+
+**Retries belong to the channel first** — The first version gave every delivery five attempts within about 30 seconds. An outage of one minute therefore failed a whole campaign for good. Now an outage pauses the channel in PostgreSQL, for all workers, and one request at a time tests whether it is over. SMS and email are independent. `attempts` counts every request, `retries_used` only unclear answers, because then this message may be the cause. That budget is 10, about five minutes. Authentication and address errors count as outages: somebody repairs them, and failing thousands of messages for a wrong key would be worse. After 24 hours without success a delivery expires, because a cart reminder is worthless by then. A broker with delayed queues would add a service and still need this logic.
+
+**Retry-After** — Seconds and all HTTP-date forms. A date is compared with the provider's own `Date` header, so a wrong clock on either side does not matter. Unusable, negative and past values fall back to the doubling pause, which has up to 25% jitter. More than one hour is cut to one hour, so a provider that asks for longer gets one test request per hour before its time is over. The pause and every slot lock the same row. So no slot is taken between the moment a pause is stored and its end. Requests that are already open, and one whose slot was taken just before, at most 100 ms earlier, can still leave (`TestNoSlotAfterACooldownBegan`).
+
+**Not found is weak evidence** — The first version accepted the first "not found" and gave up on lookups after two minutes, measured from the attempt. A worker that was down for longer than that turned its open deliveries into unknown after a single failed lookup. Now "not found" allows a repeat only 10 seconds after the request. A lookup without an answer proves nothing: it needs 24 hours and 10 failures before the result is called unknown. If the provider answers "not found" and sending is no longer allowed, two minutes are enough.
+
+**Simulation** — The mock provider follows scripted rules by count, never at random, so tests and demonstrations repeat exactly. The endpoint exists only with `PROVIDER_SIMULATION=on`. The provider stores a request on arrival, before it processes it, so refused and abandoned requests count too. Before, it recorded only those it accepted, repeated or found in conflict, although migration 4 claimed all.
 
 **Go repeats requests** — `net/http` resends a POST by itself after a broken connection if it carries an `Idempotency-Key`. That attempt would skip the consent check and the rate limit, so the client makes the body non-repeatable. A test counts the requests.
 
 **The provider's data** — It lives in its own schema of the same PostgreSQL server, which saves a second database in the demo. Nothing but convention stops the worker from reading it. A real provider would be out of reach.
 
-**Final check** — Consent is read in the statement that marks the attempt. A withdrawal committed later, typically within a few milliseconds before the provider receives the request, comes too late.
+**Final check** — Consent is read in the transaction that takes the slot and marks the attempt. A withdrawal committed later, typically within a few milliseconds before the provider receives the request, comes too late.
