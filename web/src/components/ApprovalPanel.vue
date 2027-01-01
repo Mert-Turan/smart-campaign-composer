@@ -77,6 +77,9 @@ const approve = () => {
       <button v-else type="button" class="button primary" :class="{ loading: busy }" :aria-disabled="busy !== null" aria-describedby="approve-note" @click="approve">
         {{ busy === 'approving' ? 'Approving' : busy === 'checking' ? 'Checking the approval' : `Approve & send ${messages}` }}
       </button>
+      <p v-if="busy === 'approving' || busy === 'checking'" class="note">
+        {{ busy === 'checking' ? 'No answer yet. We’re looking up what was stored.' : 'Waiting for the answer.' }} If you leave this page, the approval still counts.
+      </p>
       <p id="approve-note" class="note">
         {{ recovery ? 'This sends nothing.' : 'This can’t be undone.' }} The provider is simulated, so no real SMS or email is sent.
       </p>

@@ -58,6 +58,7 @@ async function request(url: string, body: unknown, signal: AbortSignal): Promise
       method: body ? 'POST' : 'GET',
       headers: body ? { 'Content-Type': 'application/json' } : {},
       body: body ? JSON.stringify(body) : undefined,
+      keepalive: !!body, // closing the page does not cancel what the marketer decided
       signal: AbortSignal.any([signal, AbortSignal.timeout(TIMEOUT_MS)]),
     })
     const answer = parse(await response.text())

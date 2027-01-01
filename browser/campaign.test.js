@@ -199,6 +199,121 @@ test('an approval that never arrived can be repeated', async () => {
   await delivered()
 })
 
+/** Holds the answer of an approval back. `forward` passes the request on to the backend. */
+async function holdApproval(forward = true) {
+  let release
+  const held = new Promise((resolve) => (release = resolve))
+  await page.route('**/approval', async (route) => {
+    const response = forward ? await route.fetch() : undefined
+    await held
+    await (response ? route.fulfill({ response }) : route.abort()).catch(() => {}) // the page may be gone
+  })
+  return release
+}
+const approvals = () => posts.filter((p) => p === 'approval').length
+
+test('Back during an approval neither cancels it nor lets it look undone', async () => {
+  await toReview()
+  const release = await holdApproval()
+  await approve()
+  await button('Approving').waitFor()
+  for (let i = 0; i < 2; i++) {
+    await page.goBack() // the messages and the audience are closed until the answer is known
+    await step('review')
+    await button('Approving').waitFor()
+  }
+  await page.goBack()
+  await heading('Start with a brief')
+  const notice = page.locator('.approval')
+  await notice.filter({ hasText: 'Confirming your approval' }).waitFor()
+  await accessible('pending approval on the brief')
+  await page.setViewportSize({ width: 360, height: 740 })
+  assert.ok(await notice.evaluate((e) => e.getBoundingClientRect().right <= innerWidth))
+
+  release()
+  await notice.filter({ hasText: 'Your campaign is approved' }).waitFor()
+  assert.equal(await page.locator('#brief').inputValue(), brief, 'the notice replaced what the marketer works on')
+  await accessible('approved on the brief')
+  await button('Follow delivery').click()
+  await heading('Your campaign is approved')
+  await step('delivery')
+  await delivered()
+  assert.equal(await notice.count(), 0)
+  assert.equal(approvals(), 1)
+})
+
+test('Forward returns to an approval that is still undecided', async () => {
+  await toReview()
+  const address = page.url()
+  let release
+  const held = new Promise((resolve) => (release = resolve))
+  await page.route('**/approval', async (route) => {
+    await held // the backend does not know about it yet
+    await route.continue()
+  })
+  await approve()
+  await page.evaluate(() => history.go(-3))
+  await heading('Start with a brief')
+  await page.goForward()
+  await heading('Check before you send')
+  assert.equal(page.url(), address)
+  await button('Approving').click({ force: true }) // changes nothing
+  release()
+  await heading('Your campaign is approved')
+  await delivered()
+  assert.equal(approvals(), 1)
+})
+
+test('a reload or a direct link during an approval finds its result', async () => {
+  for (const to of ['review', 'content']) {
+    await page.goto(site)
+    posts = []
+    await toReview()
+    const address = page.url().replace(/review$/, to)
+    let arrive
+    const reloaded = new Promise((resolve) => (arrive = resolve))
+    await page.route('**/approval', async (route) => {
+      const request = route.request()
+      await reloaded // the request is slower than the reload
+      await page.request.post(request.url(), { data: request.postDataJSON() })
+      await route.abort().catch(() => {})
+    })
+    await approve()
+    await button('Approving').waitFor()
+    await page.goto(address)
+    await button('Checking the approval').waitFor()
+    await step('review')
+    arrive()
+    await heading('Your campaign is approved')
+    await step('delivery')
+    await delivered()
+    assert.equal(approvals(), 1)
+    await page.unroute('**/approval')
+  }
+})
+
+test('without a server nothing is claimed, and asking again only reads', async () => {
+  await toReview()
+  let down = true
+  await page.route('**/approval', (route) => route.abort())
+  await page.route(/\/api\/campaigns\/[0-9a-f-]{36}$/, (route) => (down ? route.abort() : route.continue()))
+  await approve()
+  await page.evaluate(() => history.go(-3))
+  const notice = page.locator('.approval')
+  await notice.filter({ hasText: 'We don’t know yet' }).waitFor()
+  assert.doesNotMatch(await notice.innerText(), /nothing was sent/i)
+  await accessible('unknown approval')
+  down = false
+  await button('Check again').click()
+  await notice.filter({ hasText: 'We couldn’t confirm' }).waitFor()
+  assert.equal(approvals(), 1)
+  await button('Open campaign').click()
+  await heading('Check before you send')
+  await page.unroute('**/approval')
+  await approve()
+  await delivered()
+})
+
 test('a lost progress stream is shown and recovers', async () => {
   await toReview()
   let down = true

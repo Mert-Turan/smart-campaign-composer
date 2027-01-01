@@ -21,8 +21,9 @@ export function parseAddress(path: string): Address {
 export const formatAddress = ({ id, step }: Address) => (id ? `/campaigns/${id}${step ? `/${step}` : ''}` : '/')
 
 /** The step to show for the one that was asked for. */
-export function allowedStep(asked: Step | null, campaign: { saved: boolean; approved: boolean }): Step {
+export function allowedStep(asked: Step | null, campaign: { saved: boolean; approved: boolean; undecided?: boolean }): Step {
   if (campaign.approved) return 'delivery' // approved content never becomes editable again
+  if (campaign.undecided) return 'review' // nothing may be edited until the approval is known
   if (!campaign.saved) return asked === 'content' ? 'content' : 'audience'
   if (asked === 'delivery') return 'review'
   return asked ?? 'content'

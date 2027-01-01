@@ -1,7 +1,8 @@
 import assert from 'node:assert/strict'
 import { afterEach, mock, test } from 'node:test'
 import { approveCampaign, followProgress, isCampaign, loadCampaign, type Campaign, type CampaignOutcome, type Progress } from '../src/lib/campaignApi.ts'
-import { describeReason, describeReviewFailure } from '../src/lib/failureText.ts'
+import { describeApproval, describeReason, describeReviewFailure } from '../src/lib/failureText.ts'
+import { openApprovals, type Intent } from '../src/lib/approvalStore.ts'
 import { useCampaign } from '../src/lib/useCampaign.ts'
 
 const tally = (values = {}) => ({ total: 2, pending: 2, accepted: 0, skipped: 0, failed: 0, unknown: 0, paused: false, ...values })
@@ -62,7 +63,8 @@ test('an approval names only what was reviewed', async () => {
   assert.match(detail, /1 customer no longer matches the rules\. 2 customers withdrew consent\. Nothing was sent/)
 })
 
-function setup() {
+function setup(stored: Intent[] = []) {
+  const store = { kept: stored, read: () => store.kept, write: (intents: Intent[]) => { store.kept = intents } }
   const calls: { name: string; args: unknown[]; answer: (outcome: CampaignOutcome) => Promise<void> }[] = []
   const followed: { progress: (p: Progress) => void; alive: () => void; lost: () => void; stopped: boolean }[] = []
   const track = (name: string) => (...args: unknown[]) =>
@@ -79,8 +81,8 @@ function setup() {
       followed.push(entry)
       return () => { entry.stopped = true }
     },
-  })
-  return { calls, followed, state }
+  }, store)
+  return { calls, followed, state, store }
 }
 const ok = (campaign: Campaign): CampaignOutcome => ({ ok: true, campaign })
 const no = (failure: object) => ({ ok: false, failure }) as CampaignOutcome
@@ -186,6 +188,121 @@ test('an approval without a clear answer is looked up, never repeated', async ()
   assert.deepEqual([calls.length, state.failure.value?.code], [2, 'audience_empty'])
 })
 
+const intent: Intent = { id: 'c1', revision: 2, version: 1, messages: 4 }
+const settled = () => new Promise(setImmediate)
+
+test('leaving the page neither cancels nor hides an approval', async () => {
+  const { calls, state, store } = setup()
+  void state.open('c1')
+  await calls[0].answer(ok(draft))
+  void state.approve()
+  assert.deepEqual(store.kept, [intent]) // before the answer, in case of a reload
+  state.clear()
+  assert.deepEqual([state.campaign.value, state.busy.value, state.approvals.value[0].phase, state.undecided('c1')], [null, null, 'approving', 'approving'])
+
+  // Another campaign is opened meanwhile. The answer belongs to the first one.
+  const other = { ...draft, campaign_id: 'c2' }
+  void state.open('c2')
+  await calls[2].answer(ok(other))
+  assert.equal(state.busy.value, null)
+  await calls[1].answer(ok(approved))
+  assert.deepEqual([state.campaign.value, state.failure.value, state.approvals.value[0].phase, store.kept], [other, null, 'approved', []])
+  state.dismiss('c1')
+  assert.equal(state.approvals.value.length, 0)
+})
+
+test('coming back to an undecided approval cannot send a second one', async () => {
+  const { calls, state } = setup()
+  void state.open('c1')
+  await calls[0].answer(ok(draft))
+  void state.approve()
+  state.clear()
+  void state.open('c1')
+  await calls[2].answer(ok(draft)) // not stored yet
+  assert.equal(state.busy.value, 'approving')
+  void state.approve()
+  assert.equal(calls.length, 3)
+  await calls[1].answer(no({ code: 'network' }))
+  assert.equal(state.busy.value, 'checking')
+  await calls[3].answer(ok(approved))
+  assert.deepEqual([state.campaign.value, state.busy.value, state.approvals.value], [approved, null, []])
+  assert.equal(calls.filter((c) => c.name === 'approve').length, 1)
+})
+
+test('a refusal that arrives after coming back is shown there', async () => {
+  const { calls, state } = setup()
+  void state.open('c1')
+  await calls[0].answer(ok(draft))
+  void state.approve()
+  state.clear()
+  void state.open('c1')
+  await calls[2].answer(ok(draft))
+  await calls[1].answer(no({ code: 'content_changed' }))
+  assert.deepEqual([state.failure.value?.code, state.busy.value], ['content_changed', null])
+})
+
+test('a late answer does not disturb a campaign already shown as approved', async () => {
+  const { calls, followed, state } = setup()
+  void state.open('c1')
+  await calls[0].answer(ok(draft))
+  void state.approve()
+  state.clear()
+  void state.open('c1')
+  await calls[2].answer(ok(approved))
+  assert.deepEqual([state.approvals.value, state.busy.value], [[], null])
+  await calls[1].answer(no({ code: 'network' }))
+  await calls[3].answer(no({ code: 'network' }))
+  await calls[4].answer(no({ code: 'network' }))
+  await calls[5].answer(no({ code: 'network' }))
+  assert.deepEqual([state.campaign.value, state.failure.value, state.approvals.value, followed.length, followed[0].stopped], [approved, null, [], 1, false])
+})
+
+test('a campaign approved elsewhere does not count as a refusal', async () => {
+  const { calls, state } = setup()
+  void state.open('c1')
+  await calls[0].answer(ok(draft))
+  void state.approve()
+  state.clear()
+  await calls[1].answer(no({ code: 'campaign_approved' }))
+  assert.equal(state.approvals.value[0].phase, 'already_approved')
+})
+
+test('after a reload an approval is looked up and never repeated', async () => {
+  let { calls, state, store } = setup([intent])
+  await settled()
+  assert.deepEqual([calls.map((c) => c.name), state.approvals.value[0].phase], [['load'], 'checking'])
+  await calls[0].answer(ok(approved))
+  assert.deepEqual([state.approvals.value[0].phase, store.kept], ['approved', []])
+
+  ;({ calls, state, store } = setup([intent]))
+  await settled()
+  for (const i of [0, 1, 2]) await calls[i].answer(no({ code: 'network' }))
+  assert.deepEqual([state.approvals.value[0].phase, store.kept], ['unknown', [intent]]) // still worth asking
+  void state.recheck('c1')
+  void state.recheck('c1')
+  await settled()
+  for (const i of [3, 4, 5]) await calls[i].answer(ok(draft))
+  assert.deepEqual([state.approvals.value[0].phase, store.kept, calls.length], ['unconfirmed', [], 6])
+  assert.ok(calls.every((c) => c.name === 'load'))
+})
+
+test('stored approvals are checked, and storage may be missing', () => {
+  const values = new Map<string, string>()
+  const storage = { getItem: (k: string) => values.get(k) ?? null, setItem: (k: string, v: string) => void values.set(k, v), removeItem: (k: string) => void values.delete(k) }
+  const store = openApprovals(() => storage)
+  store.write([intent])
+  assert.deepEqual(store.read(), [intent])
+  store.write([])
+  assert.deepEqual([values.size, store.read()], [0, []])
+  for (const broken of ['{', 'null', '{}', '[null, {"id":"c1"}]']) {
+    values.set('approvals', broken)
+    assert.deepEqual(store.read(), [])
+  }
+  const refused = openApprovals(() => { throw new Error('SecurityError') })
+  refused.write([intent])
+  assert.deepEqual(refused.read(), [])
+})
+
 /** Stands in for the browser's EventSource. */
 class FakeSource extends EventTarget {
   static CLOSED = 2
@@ -240,6 +357,10 @@ test('never claims that nothing was sent when that is unknown', () => {
   for (const code of ['network', 'service_unavailable', 'unexpected_response', 'campaign_unavailable', 'approval_unconfirmed', 'approval_unknown', 'new']) {
     const { title, detail } = describeReviewFailure({ code })
     assert.doesNotMatch(title + detail, /nothing was sent/i)
+  }
+  for (const phase of ['approving', 'checking', 'approved', 'already_approved', 'unconfirmed', 'unknown', 'refused'] as const) {
+    const { title, detail } = describeApproval({ phase, messages: 4 })
+    assert.equal(/nothing was sent/i.test(title + detail), phase === 'refused')
   }
   assert.ok(describeReviewFailure({ code: 'new', message: 'pq: secret' }).detail && describeReason('new'))
 })

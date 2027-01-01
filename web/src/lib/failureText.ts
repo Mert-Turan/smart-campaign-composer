@@ -1,4 +1,5 @@
 import type { AudienceChanges, Failure } from './audienceApi'
+import type { Approval } from './useCampaign'
 
 const byCriterion: Record<string, Record<string, string>> = {
   ambiguous_targeting: {
@@ -81,6 +82,26 @@ const byReviewCode: Record<string, { title: string; detail: string }> = {
   // The approval may have been stored, so neither text claims that nothing was sent.
   approval_unconfirmed: { title: 'We couldn’t confirm your approval', detail: 'The campaign isn’t marked as approved so far. You can approve it again. Nobody gets a message twice.' },
   approval_unknown: { title: 'We don’t know yet if your approval went through', detail: 'The server can’t be reached, and sending may have started. Check again when you’re back online.' },
+}
+
+/** For an approval whose campaign is not on the screen. Only a refusal proves that nothing was sent. */
+export function describeApproval({ phase, messages }: Pick<Approval, 'phase' | 'messages'>): { title: string; detail: string } {
+  const what = `${messages.toLocaleString('en-US')} ${messages === 1 ? 'message' : 'messages'}`
+  switch (phase) {
+    case 'approving':
+    case 'checking':
+      return { title: `Confirming your approval of ${what}`, detail: 'Leaving the page didn’t cancel it. Sending may already have started.' }
+    case 'approved':
+      return { title: 'Your campaign is approved', detail: `Its ${what} are on their way.` }
+    case 'already_approved': // in another tab, maybe with other messages
+      return { title: 'This campaign was already approved', detail: 'Another version was approved before yours. Open the campaign to see what is being sent.' }
+    case 'refused':
+      return { title: 'Your approval was refused', detail: `Nothing was sent. Open the campaign with ${what} to see what changed.` }
+    case 'unconfirmed':
+      return { title: byReviewCode.approval_unconfirmed.title, detail: `The campaign with ${what} isn’t marked as approved so far. Open it to see its current state.` }
+    default:
+      return { title: byReviewCode.approval_unknown.title, detail: `The server can’t be reached, and the ${what} may already be on their way.` }
+  }
 }
 
 /** For opening, refreshing and approving a stored campaign. */

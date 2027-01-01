@@ -2,6 +2,7 @@
 import { computed, nextTick, onMounted, onUnmounted, ref, useTemplateRef, watch } from 'vue'
 import AppHeader from './components/AppHeader.vue'
 import AppIcon from './components/AppIcon.vue'
+import ApprovalNotices from './components/ApprovalNotices.vue'
 import ApprovalPanel from './components/ApprovalPanel.vue'
 import AudiencePanel from './components/AudiencePanel.vue'
 import BriefComposer from './components/BriefComposer.vue'
@@ -30,7 +31,7 @@ const campaignId = computed(() => preview.value?.campaign_id)
 const {
   content, generating, saving, writing, saved, failure: contentFailure, problems, newer, dirty, edited, generate, save, edit, cancel, adopt, offer, resolve,
 } = useContentDraft(campaignId)
-const { campaign, failure: reviewFailure, busy, refreshed, lost, updatedAt, open, approve, recover, clear } = useCampaign()
+const { campaign, failure: reviewFailure, busy, refreshed, lost, updatedAt, approvals, open, approve, recover, recheck, dismiss, undecided, clear } = useCampaign()
 const { unavailable: serviceUnavailable, mode } = useServiceStatus()
 
 const { address, go } = useNavigation(mayLeave, arrive)
@@ -76,11 +77,23 @@ function arrive(to: Address) {
     invalidate()
     void openAddress(to)
   } else {
-    const allowed = allowedStep(to.step, { saved: !!saved.value, approved: !!campaign.value?.approved_at })
-    if (allowed === 'review' && !reviewBlocked.value) void openReview(true)
+    const waiting = !!undecided(to.id)
+    const allowed = allowedStep(to.step, { saved: !!saved.value, approved: !!campaign.value?.approved_at, undecided: waiting })
+    if (waiting && campaign.value) go({ id: to.id, step: 'review' }, true)
+    else if (allowed === 'review' && !reviewBlocked.value) void openReview(true)
     else go({ id: to.id, step: allowed === 'review' ? 'content' : allowed }, true)
   }
 }
+
+/** From a notice. The address decides the step, so this only loads. */
+function openCampaign(id: string) {
+  const to: Address = { id, step: 'review' }
+  if (!mayLeave(to)) return
+  invalidate()
+  go(to)
+  void openAddress(to)
+}
+const elsewhere = computed(() => approvals.value.filter((a) => a.id !== campaign.value?.campaign_id || view.value !== 'review'))
 
 let visit = 0
 /** Opens a stored campaign at the step it allows. */
@@ -93,7 +106,7 @@ async function openAddress({ id, step: asked }: Address) {
   if (mine !== visit) return
   if (stored) {
     show(stored)
-    go({ id, step: campaignId.value ? allowedStep(asked, { saved: !!stored.content, approved: !!stored.approved_at }) : 'audience' }, true)
+    go({ id, step: campaignId.value ? allowedStep(asked, { saved: !!stored.content, approved: !!stored.approved_at, undecided: !!undecided(id) }) : 'audience' }, true)
   } else if (reviewFailure.value?.code === 'campaign_not_found') {
     go(home, true)
   }
@@ -252,6 +265,7 @@ onUnmounted(() => window.removeEventListener('beforeunload', onLeave))
     <p v-if="serviceUnavailable && !failure" class="service" role="status">
       <AppIcon name="alert" />The service isn’t ready. You can keep writing. We’ll check again every few seconds.
     </p>
+    <ApprovalNotices class="notices" :approvals="elsewhere" @open="openCampaign" @check="recheck" @dismiss="dismiss" />
     <div v-if="view === 'brief' && reviewFailure" class="opening-failure">
       <FailureNotice v-bind="describeReviewFailure(reviewFailure)" />
       <button v-if="address.id" type="button" class="link" @click="openAddress(address)">Open the campaign again</button>
@@ -323,6 +337,9 @@ onUnmounted(() => window.removeEventListener('beforeunload', onLeave))
 </template>
 
 <style scoped>
+.notices:not(:empty) {
+  margin-top: 24px;
+}
 .back {
   margin-top: 28px;
 }

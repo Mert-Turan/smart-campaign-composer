@@ -21,7 +21,12 @@ test('shows only steps the stored campaign allows', () => {
   const step = (asked: Address['step'], saved: boolean, approved = false) => allowedStep(asked, { saved, approved })
   assert.deepEqual((['audience', 'content', 'review', 'delivery', null] as const).map((s) => step(s, false)), ['audience', 'content', 'audience', 'audience', 'audience'])
   assert.deepEqual((['audience', 'content', 'review', 'delivery', null] as const).map((s) => step(s, true)), ['audience', 'content', 'review', 'review', 'content'])
-  for (const asked of ['audience', 'content', 'review', 'delivery', null] as const) assert.equal(step(asked, true, true), 'delivery')
+  for (const asked of ['audience', 'content', 'review', 'delivery', null] as const) {
+    assert.equal(step(asked, true, true), 'delivery')
+    // Nothing is editable while an approval waits for its answer.
+    assert.equal(allowedStep(asked, { saved: true, approved: false, undecided: true }), 'review')
+    assert.equal(allowedStep(asked, { saved: true, approved: true, undecided: true }), 'delivery')
+  }
 })
 
 /** A browser with a real history list. Like the real one, go() reports later. */
