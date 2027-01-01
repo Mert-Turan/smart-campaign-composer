@@ -8,6 +8,11 @@ x-test-database: &test-database
 # A crash must fail the tests, not disappear in a restart.
 x-restart: &no-restart "no"
 
+# No way out: a test can reach neither the Claude API nor anybody else.
+networks:
+  default:
+    internal: true
+
 services:
   postgres:
     restart: *no-restart
@@ -52,6 +57,7 @@ services:
     environment:
       <<: *test-database
       MEASURE: ${MEASURE:-} # set by `make measure`
+      ANTHROPIC_API_KEY: "" # only compose.live.yaml sets it
     depends_on:
       web:
         condition: service_healthy

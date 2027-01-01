@@ -5,6 +5,7 @@ package smoke
 import (
 	"context"
 	"io"
+	"net"
 	"net/http"
 	"os"
 	"strings"
@@ -58,6 +59,20 @@ type customer struct {
 func TestSimulationIsOffByDefault(t *testing.T) {
 	if status, body := call(t, "POST", "http://mock-provider:8080/simulation", `[{"on":"send","status":500}]`); status != http.StatusNotFound {
 		t.Errorf("got %d %s", status, body)
+	}
+}
+
+// TestNoWayOut protects `make test` from a call to a paid or real service, whatever a later
+// change does with keys and addresses.
+func TestNoWayOut(t *testing.T) {
+	for _, address := range []string{"api.anthropic.com:443", "1.1.1.1:443"} {
+		if conn, err := net.DialTimeout("tcp", address, 2*time.Second); err == nil {
+			conn.Close()
+			t.Errorf("the test network reaches %s", address)
+		}
+	}
+	if os.Getenv("ANTHROPIC_API_KEY") != "" {
+		t.Error("the tests have an API key")
 	}
 }
 
