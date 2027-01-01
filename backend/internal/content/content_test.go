@@ -98,6 +98,8 @@ func TestOfferMustBeTheApprovedOne(t *testing.T) {
 		{"up to 30% off", 30_00, false}, {"%30'a varan indirim", 30_00, false}, {"at least 30% off", 30_00, false},
 		{"%30 indirim ve 100 TL hediye", 30_00, false}, {"30% off plus $5 back", 30_00, false}, {"%30 indirim, 50₺", 30_00, false},
 		{"30% off, or half price", 30_00, false}, {"%30 indirim, yüzde elli de olur", 30_00, false}, {"fifty percent and 30% off", 30_00, false},
+		{"%30 indirim ve ücretsiz kargo", 30_00, false}, {"30% off, today only", 30_00, false}, {"Son gün: %30 indirim", 30_00, false},
+		{"Son günlerde sepetine eklediklerin %30 indirimli", 30_00, true}, {"Feel free to use your 30% discount today", 30_00, true},
 	} {
 		if message := checkOffer(tc.text, tc.offer, true); (message == "") != tc.ok {
 			t.Errorf("%q for %s%%: got %q, want ok %v", tc.text, tc.offer, message, tc.ok)

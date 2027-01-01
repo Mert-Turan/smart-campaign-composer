@@ -117,6 +117,9 @@ var (
 	// A limit on the offer, or a second one. A short list: the marketer's review still matters.
 	limited = regexp.MustCompile(` (?:up to|at least|en az|en fazla) (?:% |yuzde )?\d| (?:%|yuzde) ` + amount + ` (?:(?:a|e|ya|ye) )?(?:varan|kadar) `)
 	other   = regexp.MustCompile(` (?:₺|\$|€|£) ?\d| ` + amount + ` (?:₺|\$|€|£|tl|lira|usd|eur|euros?|dollars?|off|discount|indirim\S*) | (?:half (?:price|off)|yari fiyat\S*|yari yariya) `)
+	// Gifts and deadlines the campaign does not have.
+	invented = regexp.MustCompile(` (?:free (?:shipping|delivery|gift)|(?:ucretsiz|bedava) (?:kargo|teslimat|hediye)\S*|kargo (?:ucretsiz|bedava)|buy one get one|(?:bir|1) alana (?:bir|1)|` +
+		`(?:today|tonight) only|only today|last (?:day|chance)|until (?:midnight|tonight|tomorrow)|(?:sadece|yalnizca) bugun|son (?:gun|saatler|sans)) `)
 )
 
 // checkOffer compares every percentage in the text with the validated offer.
@@ -131,7 +134,7 @@ func checkOffer(text string, offer percent.BasisPoints, required bool) string {
 	if slices.ContainsFunc(stated, func(p percent.BasisPoints) bool { return p != offer }) {
 		return fmt.Sprintf("This campaign offers %s%%. Remove any other percentage or minus sign.", offer)
 	}
-	if limited.MatchString(words) || other.MatchString(rest) || strings.Contains(rest, " % ") || strings.Contains(rest, " yuzde ") || strings.Contains(rest, " percent ") {
+	if limited.MatchString(words) || other.MatchString(rest) || invented.MatchString(words) || strings.Contains(rest, " % ") || strings.Contains(rest, " yuzde ") || strings.Contains(rest, " percent ") {
 		return fmt.Sprintf("This changes the offer. State only the approved %s%% discount, in digits.", offer)
 	}
 	if required && len(stated) == 0 {
