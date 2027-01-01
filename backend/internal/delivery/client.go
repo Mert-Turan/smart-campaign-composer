@@ -38,6 +38,7 @@ type answer struct {
 	acceptance acceptance
 	silent     bool          // no HTTP response, or one that says the provider is down
 	retryAfter time.Duration // zero without a usable value
+	result     string        // for the metrics, one of results
 	err        error
 }
 
@@ -64,11 +65,11 @@ func (c client) send(ctx context.Context, j Job, p permit) answer {
 		"channel": j.Channel, "recipient": fmt.Sprintf("synthetic-%d", j.CustomerID), "subject": j.Subject, "body": j.Body,
 	})
 	if err != nil {
-		return answer{verdict: rejected, err: err}
+		return answer{verdict: rejected, result: "rejected", err: err}
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, c.url+"/messages", bytes.NewReader(body))
 	if err != nil {
-		return answer{verdict: unavailable, silent: true, err: err} // a wrong address, not a wrong message
+		return answer{verdict: unavailable, silent: true, result: "no_connection", err: err} // a wrong address, not a wrong message
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Idempotency-Key", j.ID)
@@ -82,9 +83,9 @@ func (c client) send(ctx context.Context, j Job, p permit) answer {
 	if err != nil {
 		var dial *net.OpError
 		if errors.As(err, &dial) && dial.Op == "dial" {
-			return answer{verdict: unavailable, silent: true, err: err} // no connection, so nothing was sent
+			return answer{verdict: unavailable, silent: true, result: "no_connection", err: err} // no connection, so nothing was sent
 		}
-		return answer{verdict: ambiguous, silent: true, err: err}
+		return answer{verdict: ambiguous, silent: true, result: "no_response", err: err}
 	}
 	defer res.Body.Close()
 	return classify(res)
@@ -92,26 +93,28 @@ func (c client) send(ctx context.Context, j Job, p permit) answer {
 
 // classify holds the whole policy for HTTP answers. DECISIONS.md D6 explains it.
 func classify(res *http.Response) answer {
-	a := answer{err: errors.New(res.Status)}
+	a := answer{err: errors.New(res.Status), result: "unclear"}
 	switch code := res.StatusCode; {
 	case code == http.StatusOK || code == http.StatusCreated:
 		if a.acceptance, a.err = readAcceptance(res); a.err == nil {
-			a.verdict = accepted
+			a.verdict, a.result = accepted, "accepted"
 		}
 	case code == http.StatusTooManyRequests:
-		a.verdict, a.retryAfter = unavailable, retryAfter(res.Header, time.Now())
+		a.verdict, a.result, a.retryAfter = unavailable, "rate_limited", retryAfter(res.Header, time.Now())
 	case code == http.StatusConflict:
-		a.verdict = conflict
+		a.verdict, a.result = conflict, "conflict"
 	case code == http.StatusBadRequest || code == http.StatusRequestEntityTooLarge ||
 		code == http.StatusUnsupportedMediaType || code == http.StatusUnprocessableEntity:
-		a.verdict = rejected
-	case code == http.StatusServiceUnavailable:
-		a.silent, a.retryAfter = true, retryAfter(res.Header, time.Now())
-	case code >= 500 || code == http.StatusRequestTimeout || code < 300:
-		// It may have been accepted before the error.
+		a.verdict, a.result = rejected, "rejected"
+	case code >= 500:
+		// It may have been accepted before the error. Gateways send Retry-After with 502 and
+		// 504 too, and waiting is never wrong.
+		a.silent, a.result, a.retryAfter = code == http.StatusServiceUnavailable, "server_error", retryAfter(res.Header, time.Now())
+	case code == http.StatusRequestTimeout || code < 300:
+		// Unclear as well.
 	default:
 		// 401, 403, 404, redirects and the like: our address or credentials are wrong.
-		a.verdict = unavailable
+		a.verdict, a.result = unavailable, "refused_access"
 	}
 	return a
 }

@@ -57,6 +57,7 @@ func (w Worker) Run(ctx context.Context) {
 	w.Settle = cmp.Or(w.Settle, 10*time.Second)
 	w.ReconcileFor = cmp.Or(w.ReconcileFor, 2*time.Minute)
 	w.GiveUpAfter = cmp.Or(w.GiveUpAfter, 24*time.Hour)
+	prepareMetrics()
 	r := &runner{w, queue{w.DB}, newClient(w.ProviderURL, w.Transport), map[string]*sync.Mutex{"sms": {}, "email": {}}}
 	var wg sync.WaitGroup
 	for channel := range r.pace {
@@ -83,7 +84,7 @@ func (r *runner) run(ctx context.Context, channel string) {
 			<-free
 			n++
 		}
-		jobs, err := r.claim(ctx, channel, n, r.Lease)
+		jobs, err := r.claim(ctx, channel, n, r.Lease, r.GiveUpAfter)
 		if err != nil && ctx.Err() == nil {
 			slog.Error("claiming deliveries failed", "error", err)
 		}
@@ -106,22 +107,31 @@ func (r *runner) run(ctx context.Context, channel string) {
 }
 
 func (r *runner) process(ctx context.Context, j Job) error {
+	if j.Reclaimed {
+		reclaimed.WithLabelValues(j.Channel).Inc()
+		slog.Warn("continuing the delivery of a worker that stopped", "delivery", j.ID)
+	}
 	expired := j.Waiting >= r.GiveUpAfter
 	if j.Uncertain {
 		// Ask before anything else: the customer may already have the message.
 		a, found, err := r.lookup(ctx, j.ID)
 		switch {
 		case found:
-			return r.finish(ctx, j, "accepted", "", a)
+			lookups.WithLabelValues(j.Channel, "found").Inc()
+			return r.accepted(ctx, j, a)
 		case ctx.Err() != nil:
 			return r.release(ctx, j, 0)
 		case err != nil:
+			lookups.WithLabelValues(j.Channel, "failed").Inc()
 			j.Lookups++
 			slog.Warn("lookup failed", "delivery", j.ID, "lookup", j.Lookups, "error", err)
 			if j.Age >= r.GiveUpAfter && j.Lookups >= minLookups {
 				return r.finish(ctx, j, "unknown", "provider_unreachable", acceptance{})
 			}
 			return r.release(ctx, j, r.backoff(j.Lookups))
+		}
+		lookups.WithLabelValues(j.Channel, "not_found").Inc()
+		switch {
 		case j.Age < r.Settle:
 			return r.release(ctx, j, r.Settle-j.Age)
 		case expired:
@@ -147,7 +157,18 @@ func (r *runner) process(ctx context.Context, j Job) error {
 	}
 
 	// The request has its own timeout and survives a shutdown.
-	return r.record(ctx, j, p, r.send(context.WithoutCancel(ctx), j, p))
+	started := time.Now()
+	a := r.send(context.WithoutCancel(ctx), j, p)
+	countAnswer(j, a, time.Since(started))
+	return r.record(ctx, j, p, a)
+}
+
+func (r *runner) accepted(ctx context.Context, j Job, a acceptance) error {
+	err := r.finish(ctx, j, "accepted", "", a)
+	if err == nil {
+		deliverySeconds.WithLabelValues(j.Channel).Observe((j.Waiting + time.Since(j.claimed)).Seconds())
+	}
+	return err
 }
 
 // record stores what an attempt proved, for the delivery and for its channel.
@@ -165,9 +186,20 @@ func (r *runner) record(ctx context.Context, j Job, p permit, a answer) error {
 	if a.verdict == ambiguous || a.verdict == unavailable {
 		// Errors of the channel cost the delivery nothing. An unclear answer does,
 		// because this message may be what the provider cannot handle.
-		delay, err := r.pause(ctx, j.Channel, a.silent || a.verdict == unavailable, a.retryAfter, r.Pause)
+		delay, began, err := r.pause(ctx, j.Channel, a.silent || a.verdict == unavailable, a.retryAfter, r.Pause)
 		if err != nil {
 			return err
+		}
+		if a.retryAfter == maxCooldown {
+			slog.Error("the provider asked for an implausibly long pause", "channel", j.Channel, "honored", maxCooldown)
+		}
+		if began {
+			cause := "backoff"
+			if a.retryAfter > 0 {
+				cause = "retry_after"
+			}
+			pauses.WithLabelValues(j.Channel, cause).Inc()
+			slog.Warn("the channel is paused", "channel", j.Channel, "for", delay.Round(time.Millisecond), "cause", cause)
 		}
 		if a.verdict == ambiguous {
 			j.Uncertain = true
@@ -184,7 +216,7 @@ func (r *runner) record(ctx context.Context, j Job, p permit, a answer) error {
 	}
 	switch {
 	case a.verdict == accepted:
-		return r.finish(ctx, j, "accepted", "", a.acceptance)
+		return r.accepted(ctx, j, a.acceptance)
 	case a.verdict == conflict:
 		// Something else was accepted under this key. Sending again cannot help, and
 		// nobody can say what the customer got.

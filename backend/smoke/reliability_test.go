@@ -397,3 +397,112 @@ func TestTheProviderRecordsEveryArrival(t *testing.T) {
 		}
 	}
 }
+
+// pass lets time go by for the queue. Everything it waits for is a stored moment, so
+// moving them back is the same as waiting, and long cooldowns need no long tests.
+func (s *shop) pass(d time.Duration) {
+	s.Helper()
+	s.exec("UPDATE channel_pacing SET paused_until = paused_until - $1::interval, next_at = next_at - $1::interval", d)
+	s.exec("UPDATE deliveries SET available_at = available_at - $1::interval, created_at = created_at - $1::interval, attempted_at = attempted_at - $1::interval", d)
+}
+
+// pausedFor is the remaining pause of a channel.
+func (s *shop) pausedFor(channel string) (d time.Duration) {
+	s.Helper()
+	if err := s.pool.QueryRow(s.ctx, "SELECT greatest(paused_until - clock_timestamp(), interval '0') FROM channel_pacing WHERE channel = $1", channel).Scan(&d); err != nil {
+		s.Fatal(err)
+	}
+	return d
+}
+
+// TestALongCooldownIsHonored: the first version cut Retry-After to an hour and then sent
+// a request the provider had asked not to get yet.
+func TestALongCooldownIsHonored(t *testing.T) {
+	for name, tc := range map[string]struct {
+		value string
+		want  time.Duration
+	}{
+		"seconds":             {"18000", 5 * time.Hour},
+		"a date":              {time.Now().Add(5 * time.Hour).UTC().Format(http.TimeFormat), 5 * time.Hour},
+		"more than we expect": {"99999999999", 30 * 24 * time.Hour},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			s := newShop(t)
+			s.mustApprove(s.draft()) // 2 SMS and 2 emails
+			s.exec("UPDATE channel_pacing SET next_at = now()")
+			url, _ := s.simulate(provider.Rule{On: "send", Channel: "sms", Times: 1, Status: 429, RetryAfter: tc.value, DelayMS: 50})
+			first, second := s.start(s.worker(url)), s.start(s.worker(url))
+			s.waitFor("the emails and the pause", "channel_pacing WHERE paused_until > now() + interval '1 hour' AND 2 = (SELECT count(*) FROM deliveries WHERE channel = 'email' AND status = 'accepted')")
+			if left := s.pausedFor("sms"); left > tc.want || left < tc.want-time.Minute {
+				t.Errorf("paused for %s, want %s", left, tc.want)
+			}
+			if s.pausedFor("email") != 0 {
+				t.Error("email is paused as well")
+			}
+			// One SMS was refused. The other one may have had its slot already.
+			sent := s.count("provider.requests WHERE channel = 'sms'")
+			if tc.want > 24*time.Hour {
+				return
+			}
+			s.pass(tc.want - 5*time.Minute)
+			time.Sleep(200 * time.Millisecond) // twenty polls
+			if n := s.count("provider.requests WHERE channel = 'sms'"); n != sent {
+				t.Errorf("%d SMS requests during the cooldown, want %d", n, sent)
+			}
+			s.pass(5 * time.Minute)
+			s.waitFor("the SMS", "(SELECT count(*) AS n FROM deliveries WHERE status = 'accepted') d WHERE n = 4")
+			first()
+			second()
+			if s.count("provider.acceptances") != 4 || s.count("provider.requests") != 5 {
+				t.Errorf("%d requests: %s", s.count("provider.requests"), s.results())
+			}
+		})
+	}
+}
+
+// TestDeliveriesExpireDuringACooldown: with pauses of days, nothing may wait for their end
+// that could not be sent afterwards anyway.
+func TestDeliveriesExpireDuringACooldown(t *testing.T) {
+	s := newShop(t)
+	s.onlyFatih()
+	url, simulation := s.simulate(provider.Rule{On: "send", Times: 1, Status: 429, RetryAfter: "172800"})
+	stop := s.start(s.worker(url))
+	s.waitFor("the refusal", "deliveries WHERE attempts = 1 AND lease_token IS NULL")
+	s.pass(23 * time.Hour)
+	time.Sleep(100 * time.Millisecond)
+	s.expectResult("6 sms pending", 1)
+	s.pass(2 * time.Hour)
+	s.waitFor("the end", "deliveries WHERE status <> 'pending'")
+	stop()
+	s.expectResult("6 sms failed expired", 1) // the 429 proves that nothing was accepted
+	if left := s.pausedFor("sms"); left < 22*time.Hour {
+		t.Errorf("the pause was shortened to %s", left)
+	}
+
+	// An unclear result is still looked up during the pause and not declared failed.
+	s = newShop(t)
+	s.onlyFatih()
+	url, simulation = s.simulate(provider.Rule{On: "send", Times: 1, Drop: "after"}, provider.Rule{On: "lookup", Status: 503})
+	s.start(s.worker(url))
+	s.waitFor("the lost answer", "deliveries WHERE uncertain AND lookups > 0")
+	s.exec("UPDATE channel_pacing SET paused_until = now() + interval '3 days', trouble = 3")
+	s.pass(25 * time.Hour)
+	_ = simulation.Set()
+	s.waitFor("the result", "deliveries WHERE status <> 'pending'")
+	s.expectResult("6 sms accepted", 1)
+}
+
+// TestALaterAnswerDoesNotShortenACooldown has requests open when the long pause begins.
+func TestALaterAnswerDoesNotShortenACooldown(t *testing.T) {
+	s := newShop(t)
+	s.crowd(20)
+	s.mustApprove(s.draft())
+	url, _ := s.simulate(provider.Rule{On: "send", Channel: "sms", Times: 1, Status: 429, RetryAfter: "7200", DelayMS: 50},
+		provider.Rule{On: "send", Channel: "sms", Status: 429, RetryAfter: "1", DelayMS: 200})
+	s.start(s.worker(url))
+	s.waitFor("a later refusal", "(SELECT count(*) AS n FROM deliveries WHERE channel = 'sms' AND attempts = 1 AND lease_token IS NULL) d WHERE n >= 3")
+	if left := s.pausedFor("sms"); left < 119*time.Minute {
+		t.Errorf("only %s are left", left)
+	}
+}

@@ -22,8 +22,9 @@ const (
 	maxOpen = 10
 	// openAfter bad answers in a row, a channel is tested with one request at a time.
 	openAfter = 3
-	// maxCooldown limits what a provider can ask for with Retry-After.
-	maxCooldown = time.Hour
+	// maxCooldown is the longest Retry-After we believe. It covers a monthly quota. Anything
+	// longer is taken for a mistake, which must not silence a channel for years.
+	maxCooldown = 30 * 24 * time.Hour
 	maxPause    = time.Minute
 )
 
@@ -41,22 +42,26 @@ type Job struct {
 	Uncertain  bool          // an earlier attempt may have been accepted
 	Age        time.Duration // since the latest attempt
 	Waiting    time.Duration // since the approval
+	Reclaimed  bool          // from a worker whose lease ended without a result
+
+	claimed time.Time
 }
 
 type queue struct{ db *pgxpool.Pool }
 
 // claim leases due jobs. Workers skip each other's rows. An expired lease makes a job
 // due again, so work of a crashed worker is found without a separate cleanup. While the
-// channel is paused, only uncertain deliveries are due: they need a lookup, not a send.
-func (q queue) claim(ctx context.Context, channel string, limit int, lease time.Duration) ([]Job, error) {
+// channel is paused, only deliveries that need no send are due: uncertain ones, for a
+// lookup, and expired ones, which must not wait for the end of a long pause.
+func (q queue) claim(ctx context.Context, channel string, limit int, lease, expiry time.Duration) ([]Job, error) {
 	// A shutdown during the query could claim jobs that nobody releases until the lease ends.
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	rows, err := q.db.Query(ctx, `
 		WITH due AS MATERIALIZED (
-			SELECT id FROM deliveries
+			SELECT id, lease_token IS NOT NULL AS reclaimed FROM deliveries
 			WHERE channel = $1 AND status = 'pending' AND available_at <= now()
-				AND (uncertain OR EXISTS (SELECT FROM channel_pacing WHERE channel = $1 AND paused_until <= clock_timestamp()))
+				AND (uncertain OR created_at <= now() - $4::interval OR EXISTS (SELECT FROM channel_pacing WHERE channel = $1 AND paused_until <= clock_timestamp()))
 			ORDER BY available_at LIMIT $2
 			FOR UPDATE SKIP LOCKED
 		)
@@ -64,11 +69,15 @@ func (q queue) claim(ctx context.Context, channel string, limit int, lease time.
 		FROM due WHERE d.id = due.id
 		RETURNING d.id::text, customer_id, channel, coalesce(subject, ''), body, lease_token::text,
 			attempts, retries_used, lookups, uncertain,
-			coalesce(clock_timestamp() - attempted_at, interval '0'), clock_timestamp() - created_at`, channel, limit, lease)
+			coalesce(clock_timestamp() - attempted_at, interval '0'), clock_timestamp() - created_at, due.reclaimed`, channel, limit, lease, expiry)
 	if err != nil {
 		return nil, err
 	}
-	return pgx.CollectRows(rows, pgx.RowToStructByPos[Job])
+	jobs, err := pgx.CollectRows(rows, pgx.RowToStructByPos[Job])
+	for i := range jobs {
+		jobs[i].claimed = time.Now()
+	}
+	return jobs, err
 }
 
 var errLost = errors.New("the lease is no longer valid")
@@ -143,10 +152,10 @@ func (q queue) begin(ctx context.Context, j Job) (p permit, wait time.Duration, 
 	return p, wait, reason, err
 }
 
-// pause stops a channel for all workers and returns for how long. A bad answer counts
-// once per pause, however many open requests fail together. Without a Retry-After the
+// pause stops a channel for all workers. It returns for how long, and whether this answer
+// began the pause. A bad answer counts once per pause, however many open requests fail together. Without a Retry-After the
 // pause doubles. A single server error pauses nothing until openAfter in a row.
-func (q queue) pause(ctx context.Context, channel string, atOnce bool, asked, base time.Duration) (d time.Duration, err error) {
+func (q queue) pause(ctx context.Context, channel string, atOnce bool, asked, base time.Duration) (d time.Duration, began bool, err error) {
 	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
 	defer cancel()
 	least := 0
@@ -161,9 +170,9 @@ func (q queue) pause(ctx context.Context, channel string, atOnce bool, asked, ba
 			WHEN new.paused OR new.trouble < $6 THEN interval '0'
 			ELSE least($4::interval * 2 ^ least(new.trouble - $6, 20), $5) * (1 + random() / 4) END)
 		FROM new WHERE c.channel = new.channel
-		RETURNING greatest(c.paused_until - clock_timestamp(), interval '0')`,
-		channel, least, asked, base, maxPause, openAfter).Scan(&d)
-	return d, err
+		RETURNING greatest(c.paused_until - clock_timestamp(), interval '0'), NOT new.paused AND c.paused_until > clock_timestamp()`,
+		channel, least, asked, base, maxPause, openAfter).Scan(&d, &began)
+	return d, began, err
 }
 
 // healthy opens the channel again after a definite answer.

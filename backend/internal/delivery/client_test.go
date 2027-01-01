@@ -3,6 +3,7 @@ package delivery
 import (
 	"io"
 	"net/http"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -26,9 +27,16 @@ func TestRetryAfter(t *testing.T) {
 		{"-5", "", 0},
 		{"1.5", "", 0},
 		{"soon", "", 0},
-		{"86400", "", maxCooldown},
+		{"3601", "", time.Hour + time.Second}, // honored in full, not cut to an hour
+		{"86400", "", 24 * time.Hour},
+		{date(7 * 24 * time.Hour), "", 7 * 24 * time.Hour},
+		{"2592000", "", maxCooldown}, // exactly the longest we believe
+		{"2592001", "", maxCooldown},
 		{"99999999999999999999999", "", maxCooldown},
 		{date(1000 * time.Hour), "", maxCooldown},
+		{"1e3", "", 0},
+		{"60, 120", "", 0},
+		{"Mon, 32 Dec 2026 09:00:00 GMT", "", 0},
 	} {
 		h := http.Header{}
 		h.Set("Retry-After", tc.value)
@@ -71,6 +79,22 @@ func TestClassify(t *testing.T) {
 		a := classify(&http.Response{StatusCode: tc.status, Header: http.Header{}, Body: io.NopCloser(strings.NewReader(tc.body))})
 		if a.verdict != tc.want || a.silent != tc.silent || (a.err == nil) != (tc.want == accepted) {
 			t.Errorf("%d %s: got %+v, want verdict %d", tc.status, tc.body, a, tc.want)
+		}
+	}
+}
+
+// TestRetryAfterByStatus lists which answers can pause a channel for as long as they ask.
+func TestRetryAfterByStatus(t *testing.T) {
+	for status, want := range map[int]time.Duration{
+		429: 2 * time.Hour, 500: 2 * time.Hour, 502: 2 * time.Hour, 503: 2 * time.Hour, 504: 2 * time.Hour,
+		404: 0, 409: 0, 422: 0,
+	} {
+		a := classify(&http.Response{StatusCode: status, Header: http.Header{"Retry-After": {"7200"}}, Body: http.NoBody})
+		if a.retryAfter != want {
+			t.Errorf("%d: got %s, want %s", status, a.retryAfter, want)
+		}
+		if !slices.Contains(results, a.result) {
+			t.Errorf("%d: the metrics do not know %q", status, a.result)
 		}
 	}
 }
