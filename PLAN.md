@@ -1,6 +1,6 @@
 # Smart Campaign Composer | Delivery plan
 
-**Status: day 3 work is done except metrics. Added since day 2: simulated failures, delays and 429, `Retry-After`, channel-wide pauses with jitter, recovery after long outages, rate measurements with up to six workers and stalls, an address per step, recovery of a lost approval answer and a Claude adapter tested against a local fake. Open: several thousand seeded customers (R02), metrics (R12), a live trial and evaluation with Claude (optional, needs a key and explicit approval) and the AI session records (R17).** Reading this file does not authorize work. For the preparation session, follow only the explicit setup prompt and stop. Later, work on one requested outcome at a time. No automatic commits, pushes or deployments.
+**Status: all mandatory features are implemented and tested without a key. Added since day 3: 5,000 synthetic customers (R02), metrics and logs (R12), an evaluation command (R07), full `Retry-After` and approvals that survive leaving the page. Open: review of the AI session records (R17), personal review (R16), the clean-clone check and submission (R19). Optional and not done: a live trial with Claude, which needs a key and explicit approval.** Reading this file does not authorize work. For the preparation session, follow only the explicit setup prompt and stop. Later, work on one requested outcome at a time. No automatic commits, pushes or deployments.
 
 ## What the demo must prove
 
