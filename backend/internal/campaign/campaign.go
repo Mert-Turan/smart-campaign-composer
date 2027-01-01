@@ -146,7 +146,25 @@ func approved(c stored) *Error {
 // campaign, and it reads their results only after it has the lock. Repeating an
 // approval that succeeded succeeds again without creating anything.
 func (s *Service) Approve(ctx context.Context, id string, revision, version int) error {
-	return pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
+	created, err := s.approve(ctx, id, revision, version)
+	var known *Error
+	switch {
+	case errors.As(err, &known):
+		approvals.WithLabelValues(known.Code).Inc()
+	case err != nil:
+		approvals.WithLabelValues(errStorage.Code).Inc()
+	case created == 0:
+		approvals.WithLabelValues("repeated").Inc()
+	default:
+		approvals.WithLabelValues("approved").Inc()
+		slog.Info("campaign approved", "campaign", id, "revision", revision, "deliveries", created)
+	}
+	return err
+}
+
+// approve returns how many deliveries it created: none for a repeated approval.
+func (s *Service) approve(ctx context.Context, id string, revision, version int) (created int, err error) {
+	err = pgx.BeginFunc(ctx, s.DB, func(tx pgx.Tx) error {
 		c, err := load(ctx, tx, id, true)
 		if err != nil {
 			return err
@@ -182,16 +200,17 @@ func (s *Service) Approve(ctx context.Context, id string, revision, version int)
 		if changes != (segment.Changes{}) {
 			return &Error{Code: "audience_changed", Message: "Some customers changed since you reviewed the audience.", Changes: &changes}
 		}
-		if err := enqueue(ctx, tx, id, latest.Content, recipients); err != nil {
+		if created, err = enqueue(ctx, tx, id, latest.Content, recipients); err != nil {
 			return err
 		}
 		_, err = tx.Exec(ctx, "UPDATE campaigns SET approved_revision = $2, approved_at = now() WHERE id = $1::uuid", id, revision)
 		return err
 	})
+	return created, err
 }
 
 // enqueue stores the final text of every message. Nothing renders it again later.
-func enqueue(ctx context.Context, tx pgx.Tx, id string, c content.Content, recipients []segment.Recipient) error {
+func enqueue(ctx context.Context, tx pgx.Tx, id string, c content.Content, recipients []segment.Recipient) (int, error) {
 	var customers []int64
 	var channels, variants, bodies []string
 	var subjects []*string
@@ -214,5 +233,5 @@ func enqueue(ctx context.Context, tx pgx.Tx, id string, c content.Content, recip
 	if err == nil && tag.RowsAffected() != int64(len(customers)) {
 		err = fmt.Errorf("created %d of %d deliveries", tag.RowsAffected(), len(customers))
 	}
-	return err
+	return len(customers), err
 }

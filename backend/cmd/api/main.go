@@ -11,6 +11,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+
 	"smartcampaign/internal/campaign"
 	"smartcampaign/internal/content"
 	"smartcampaign/internal/database"
@@ -56,6 +59,8 @@ func run(ctx context.Context) error {
 
 	mux := service.NewMux()
 	mux.HandleFunc("GET /readyz", service.Readiness(pool.Ping))
+	prometheus.MustRegister(campaign.Collector{DB: pool})
+	mux.Handle("GET /metrics", promhttp.Handler())
 	mux.HandleFunc("GET /mode", func(w http.ResponseWriter, _ *http.Request) {
 		service.WriteJSON(w, http.StatusOK, map[string]string{"model": mode})
 	})

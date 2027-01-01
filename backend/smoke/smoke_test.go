@@ -25,6 +25,8 @@ func TestServicesRespond(t *testing.T) {
 		{"api health through web", "http://web/api/healthz", `"status":"ok"`},
 		{"api readiness through web", "http://web/api/readyz", `"database":"ok"`},
 		{"model mode through web", "http://web/api/mode", `"model":"mock"`},
+		{"api metrics through web", "http://web/api/metrics", `smartcampaign_deliveries{channel="sms",status="unknown"} 0`},
+		{"worker metrics", "http://worker:8080/metrics", `smartcampaign_provider_responses_total{channel="sms",result="conflict"} 0`},
 		{"worker readiness", "http://worker:8080/readyz", `"database":"ok"`},
 		{"mock provider health", "http://mock-provider:8080/healthz", `"status":"ok"`},
 	} {

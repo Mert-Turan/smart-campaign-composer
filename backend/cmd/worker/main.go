@@ -10,6 +10,8 @@ import (
 	"sync"
 	"syscall"
 
+	"github.com/prometheus/client_golang/prometheus/promhttp"
+
 	"smartcampaign/internal/database"
 	"smartcampaign/internal/delivery"
 	"smartcampaign/internal/service"
@@ -43,5 +45,6 @@ func run(ctx context.Context) error {
 
 	mux := service.NewMux()
 	mux.HandleFunc("GET /readyz", service.Readiness(pool.Ping))
+	mux.Handle("GET /metrics", promhttp.Handler())
 	return service.Serve(ctx, ":8080", mux)
 }
