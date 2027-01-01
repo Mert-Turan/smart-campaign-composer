@@ -11,6 +11,8 @@ import (
 	"time"
 
 	"github.com/jackc/pgx/v5"
+
+	"smartcampaign/internal/model"
 )
 
 const (
@@ -166,7 +168,7 @@ func TestRequestAndDependencyErrors(t *testing.T) {
 		{"blank brief", valid, briefBody("  \n"), 400, codeInvalidRequest},
 		{"long brief", valid, briefBody(strings.Repeat("ş", maxBriefLength+1)), 400, codeInvalidRequest},
 		{"large body", valid, briefBody(strings.Repeat("a", 17<<10)), 413, codeInvalidRequest},
-		{"model down", stubModel{err: errors.New("secret key refused")}, briefBody(validBrief), 502, codeModelDown},
+		{"model down", stubModel{err: errors.New("secret key refused")}, briefBody(validBrief), 502, model.Unavailable},
 		{"database down", valid, briefBody(validBrief), 503, codeDatabaseDown},
 	} {
 		t.Run(tc.name, func(t *testing.T) {

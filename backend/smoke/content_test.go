@@ -9,11 +9,9 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
-	"os"
 	"strings"
 	"testing"
 	"time"
-	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5/pgxpool"
 
@@ -374,64 +372,18 @@ func TestEditsAreValidatedAndNeverOverwritten(t *testing.T) {
 }
 
 type countingModel struct {
-	llm.Mock
+	languageModel
 	segments, contents int
 }
 
 func (m *countingModel) ExtractSegment(ctx context.Context, brief string) ([]byte, error) {
 	m.segments++
-	return m.Mock.ExtractSegment(ctx, brief)
+	return m.languageModel.ExtractSegment(ctx, brief)
 }
 
 func (m *countingModel) GenerateContent(ctx context.Context, in content.Input, emit func([]byte) error) error {
 	m.contents++
-	return m.Mock.GenerateContent(ctx, in, emit)
-}
-
-// TestMockContentEvaluation takes each brief through both stages. Like the segment
-// evaluation it checks our contract and the mock, not the quality of a real model.
-func TestMockContentEvaluation(t *testing.T) {
-	raw, err := os.ReadFile("testdata/content.json")
-	if err != nil {
-		t.Fatal(err)
-	}
-	type evaluation struct {
-		Name, Brief, Offer, Greeting, Neutral string
-		MaxSMS                                int `json:"max_sms"`
-	}
-	bodies := map[string]string{}
-	for _, tc := range decode[[]evaluation](t, string(raw)) {
-		t.Run(tc.Name, func(t *testing.T) {
-			ctx, tx := withFixtures(t)
-			model := &countingModel{}
-			preview, err := segment.Previewer{Model: model, DB: tx, Now: func() time.Time { return fixedT }}.Preview(ctx, tc.Brief)
-			if err != nil {
-				t.Fatal(err)
-			}
-			w := httptest.NewRecorder()
-			contentHandler(&content.Service{Model: model, DB: tx}).ServeHTTP(w, httptest.NewRequest("POST", "/campaigns/"+preview.CampaignID+"/content", nil))
-			_, last := newStream(w.Result()).rest(t)
-			if last.name != "complete" {
-				t.Fatalf("got %+v", last)
-			}
-			got := decode[content.Revision](t, last.data)
-			c := got.Content
-			if c.Greeting != tc.Greeting || c.NeutralGreeting != tc.Neutral || !strings.Contains(c.SMSBody, tc.Offer+" ") ||
-				!strings.Contains(c.EmailBody, tc.Offer) || utf8.RuneCountInString(c.NeutralGreeting+" "+c.SMSBody) > tc.MaxSMS {
-				t.Errorf("got %+v", c)
-			}
-			if a := got.Assignments; a.SMS != (content.Tally{Personalized: 2}) || a.Email != (content.Tally{Personalized: 2}) {
-				t.Errorf("got assignments %+v", a) // A and F by SMS, A and C by email
-			}
-			if model.segments != 1 || model.contents != 1 {
-				t.Errorf("got %d targeting and %d content calls, want one each", model.segments, model.contents)
-			}
-			if same := bodies[c.EmailBody]; same != "" {
-				t.Errorf("same copy as %s", same)
-			}
-			bodies[c.EmailBody] = tc.Name
-		})
-	}
+	return m.languageModel.GenerateContent(ctx, in, emit)
 }
 
 func TestOnlyEligibleAudiencesBecomeCampaigns(t *testing.T) {

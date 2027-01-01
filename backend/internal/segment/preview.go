@@ -12,7 +12,10 @@ import (
 	"unicode/utf8"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
 
+	"smartcampaign/internal/model"
 	"smartcampaign/internal/percent"
 	"smartcampaign/internal/service"
 	"smartcampaign/internal/strictjson"
@@ -65,15 +68,46 @@ type Counts struct {
 	PlannedDeliveries int `json:"planned_deliveries"`
 }
 
+var (
+	previews = promauto.NewCounterVec(prometheus.CounterOpts{
+		Name: "smartcampaign_audience_previews_total",
+		Help: "Analyzed briefs by status or error code. Only eligible ones are stored as campaigns.",
+	}, []string{"result"})
+	querySeconds = promauto.NewHistogram(prometheus.HistogramOpts{
+		Name:    "smartcampaign_audience_query_seconds",
+		Help:    "Duration of the audience query of a preview.",
+		Buckets: []float64{.001, .0025, .005, .01, .025, .05, .1, .5, 2.5},
+	})
+)
+
 // Preview returns *Error for every failure.
 func (p Previewer) Preview(ctx context.Context, text string) (*Preview, error) {
+	preview, err := p.preview(ctx, text)
+	var known *Error
+	switch {
+	case errors.Is(ctx.Err(), context.Canceled):
+		previews.WithLabelValues("cancelled").Inc()
+	case errors.As(err, &known):
+		previews.WithLabelValues(known.Code).Inc()
+	case err == nil:
+		previews.WithLabelValues(preview.Status).Inc()
+		slog.Info("audience previewed", "campaign", preview.CampaignID, "status", preview.Status,
+			"matched", preview.Audience.MatchedCustomers, "planned", preview.Audience.PlannedDeliveries)
+	}
+	return preview, err
+}
+
+func (p Previewer) preview(ctx context.Context, text string) (*Preview, error) {
 	if !utf8.ValidString(text) || strings.TrimSpace(text) == "" || utf8.RuneCountInString(text) > maxBriefLength {
 		return nil, &Error{Code: codeInvalidRequest, Message: fmt.Sprintf("Provide a brief of 1 to %d characters.", maxBriefLength)}
 	}
+	started := time.Now()
 	raw, err := p.Model.ExtractSegment(ctx, text)
+	model.Observe("targeting", started)
 	if err != nil {
 		slog.Error("segment model call failed", "error", err)
-		return nil, &Error{Code: codeModelDown, Message: "The language model did not respond. Try again."}
+		code := model.Code(err)
+		return nil, &Error{Code: code, Message: model.Messages[code]}
 	}
 	result, err := interpret(text, raw)
 	if err != nil {
@@ -87,7 +121,9 @@ func (p Previewer) Preview(ctx context.Context, text string) (*Preview, error) {
 
 	rule := result.Rule
 	at := p.Now().UTC().Truncate(time.Microsecond) // PostgreSQL precision
+	started = time.Now()
 	recipients, err := Resolve(ctx, p.DB, rule, at)
+	querySeconds.Observe(time.Since(started).Seconds())
 	if err != nil {
 		slog.Error("audience query failed", "error", err)
 		return nil, &Error{Code: codeDatabaseDown, Message: "The audience could not be calculated. Try again."}
@@ -158,8 +194,12 @@ var httpStatus = map[string]int{
 	codeUnsupported:    http.StatusUnprocessableEntity,
 	codeDiscount:       http.StatusUnprocessableEntity,
 	codeModelOutput:    http.StatusBadGateway,
-	codeModelDown:      http.StatusBadGateway,
 	codeDatabaseDown:   http.StatusServiceUnavailable,
+
+	model.Unavailable:   http.StatusBadGateway,
+	model.Misconfigured: http.StatusBadGateway,
+	model.Declined:      http.StatusBadGateway,
+	model.Busy:          http.StatusServiceUnavailable,
 }
 
 // ServeHTTP handles the audience preview endpoint. It returns counts, never customer records.
@@ -186,7 +226,7 @@ func (p Previewer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
-	ctx, cancel := context.WithTimeout(r.Context(), 30*time.Second) // mostly for a live model
+	ctx, cancel := context.WithTimeout(r.Context(), 45*time.Second) // mostly for a live model. nginx waits 60.
 	defer cancel()
 	preview, err := p.Preview(ctx, request.Brief)
 	if err != nil {

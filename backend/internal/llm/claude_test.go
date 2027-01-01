@@ -15,6 +15,7 @@ import (
 	"time"
 
 	"smartcampaign/internal/content"
+	"smartcampaign/internal/model"
 )
 
 const key = "test-key-not-a-secret"
@@ -112,12 +113,13 @@ func TestSchemasUseSupportedFeatures(t *testing.T) {
 				for name := range node["properties"].(map[string]any) {
 					names = append(names, name)
 				}
+				required := node["required"].([]any)
 				for _, name := range names {
-					if !slices.Contains(node["required"].([]string), name) {
+					if !slices.Contains(required, any(name)) {
 						t.Errorf("%s.%s is optional", path, name)
 					}
 				}
-				if node["additionalProperties"] != false || len(names) != len(node["required"].([]string)) {
+				if node["additionalProperties"] != false || len(names) != len(required) {
 					t.Errorf("%s is open or requires an unknown property", path)
 				}
 				for name, property := range node["properties"].(map[string]any) {
@@ -140,8 +142,61 @@ func TestSchemasUseSupportedFeatures(t *testing.T) {
 			}
 		}
 	}
-	check("segment", segmentSchema)
-	check("content", contentSchema)
+	// Checked as it is sent, not as it is written in Go.
+	for name, schema := range map[string]map[string]any{"segment": segmentSchema, "content": contentSchema} {
+		raw, err := json.Marshal(schema)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sent map[string]any
+		if err := json.Unmarshal(raw, &sent); err != nil {
+			t.Fatal(err)
+		}
+		check(name, sent)
+	}
+}
+
+// TestDraftsAreWrittenInReadingOrder: Claude returns required properties in the order of the
+// schema, and Go sorts maps.
+func TestDraftsAreWrittenInReadingOrder(t *testing.T) {
+	var body string
+	c := fake(t, func(w http.ResponseWriter, r *http.Request) {
+		raw, _ := io.ReadAll(r.Body)
+		body = string(raw)
+		begin(w)
+		end(w, "end_turn")
+	})
+	if err := c.GenerateContent(t.Context(), content.Input{Language: "en", Percent: 30_00}, func([]byte) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	_, properties, found := strings.Cut(body, `"properties":`)
+	last := -1
+	for _, name := range []string{"greeting", "neutral_greeting", "sms_body", "email_subject", "email_body"} {
+		at := strings.Index(properties, `"`+name+`":{"type":"string"}`)
+		if !found || at <= last {
+			t.Errorf("%s is at %d, after %d in %s", name, at, last, properties)
+		}
+		last = at
+	}
+}
+
+// TestALongWaitIsReportedAtOnce: the SDK would sleep for the whole Retry-After, and the
+// marketer would see a timeout instead of the reason.
+func TestALongWaitIsReportedAtOnce(t *testing.T) {
+	var calls atomic.Int32
+	c := fake(t, func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("Retry-After", "60")
+		w.WriteHeader(429)
+		fmt.Fprint(w, `{"type":"error","error":{"type":"rate_limit_error","message":"x"}}`)
+	})
+	ctx, cancel := context.WithTimeout(t.Context(), 3*time.Second)
+	defer cancel()
+	_, err := c.ExtractSegment(ctx, "x")
+	if model.Code(err) != model.Busy || calls.Load() != 1 {
+		t.Errorf("got %v after %d calls", err, calls.Load())
+	}
 }
 
 func TestClaudeStreamsBeforeTheAnswerEnds(t *testing.T) {
@@ -185,21 +240,30 @@ func TestClaudeFailures(t *testing.T) {
 		handler http.HandlerFunc
 		want    string
 		calls   int32
+		code    string
 	}{
-		"bad key":        {refuse(401, "authentication_error"), "status 401, authentication_error", 1},
-		"bad request":    {refuse(400, "invalid_request_error"), "status 400", 1},
-		"unknown model":  {refuse(404, "not_found_error"), "status 404", 1},
-		"rate limited":   {refuse(429, "rate_limit_error"), "status 429, rate_limit_error", 3},
-		"overloaded":     {refuse(529, "overloaded_error"), "status 529", 3},
-		"refused":        {stopped("refusal"), `"refusal"`, 1},
-		"truncated":      {stopped("max_tokens"), `"max_tokens"`, 1},
-		"schema not met": {stopped("schema_enforcement_failed"), `"schema_enforcement_failed"`, 1},
-		"cut off":        {func(w http.ResponseWriter, _ *http.Request) { begin(w); text(w, `{"greeting":"x"}`) }, "incomplete", 1},
+		"bad key":        {refuse(401, "authentication_error"), "status 401, authentication_error", 1, model.Misconfigured},
+		"bad request":    {refuse(400, "invalid_request_error"), "status 400", 1, model.Misconfigured},
+		"no credit":      {refuse(402, "billing_error"), "status 402", 1, model.Misconfigured},
+		"server error":   {refuse(500, "api_error"), "status 500", 3, model.Unavailable},
+		"unknown model":  {refuse(404, "not_found_error"), "status 404", 1, model.Misconfigured},
+		"rate limited":   {refuse(429, "rate_limit_error"), "status 429, rate_limit_error", 3, model.Busy},
+		"overloaded":     {refuse(529, "overloaded_error"), "status 529", 3, model.Busy},
+		"refused":        {stopped("refusal"), `"refusal"`, 1, model.Declined},
+		"truncated":      {stopped("max_tokens"), `"max_tokens"`, 1, model.Unavailable},
+		"context full":   {stopped("model_context_window_exceeded"), `"model_context_window_exceeded"`, 1, model.Unavailable},
+		"a new reason":   {stopped("something_new"), `"something_new"`, 1, model.Unavailable},
+		"schema not met": {stopped("schema_enforcement_failed"), `"schema_enforcement_failed"`, 1, model.Unavailable},
+		"cut off":        {func(w http.ResponseWriter, _ *http.Request) { begin(w); text(w, `{"greeting":"x"}`) }, "incomplete", 1, model.Unavailable},
 		"error in stream": {func(w http.ResponseWriter, _ *http.Request) {
 			begin(w)
 			event(w, "error", `{"type":"error","error":{"type":"overloaded_error","message":"quotes the brief"}}`)
-		}, "overloaded_error", 1},
-		"broken event": {func(w http.ResponseWriter, _ *http.Request) { begin(w); event(w, "content_block_delta", `{"type":`) }, "claude", 1},
+		}, "overloaded_error", 1, model.Busy},
+		"broken event": {func(w http.ResponseWriter, _ *http.Request) { begin(w); event(w, "content_block_delta", `{"type":`) }, "claude", 1, model.Unavailable},
+		"not a stream": {func(w http.ResponseWriter, _ *http.Request) {
+			w.Header().Set("Content-Type", "text/html")
+			fmt.Fprint(w, "<html>quotes the brief</html>")
+		}, "claude", 1, model.Unavailable},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -208,6 +272,9 @@ func TestClaudeFailures(t *testing.T) {
 			_, err := c.ExtractSegment(t.Context(), "quotes the brief")
 			if err == nil || !strings.Contains(err.Error(), tc.want) || strings.Contains(err.Error(), "quotes") || strings.Contains(err.Error(), key) {
 				t.Errorf("got %v, want %s", err, tc.want)
+			}
+			if model.Code(err) != tc.code {
+				t.Errorf("got %s, want %s", model.Code(err), tc.code)
 			}
 			if calls.Load() != tc.calls {
 				t.Errorf("%d calls, want %d", calls.Load(), tc.calls)

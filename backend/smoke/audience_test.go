@@ -3,7 +3,6 @@ package smoke
 import (
 	"bytes"
 	"encoding/json"
-	"errors"
 	"io"
 	"net/http"
 	"os"
@@ -100,6 +99,7 @@ type evaluation struct {
 	Days, SMS, Email                                    int
 	Customers                                           []int64
 	Preferences                                         []string
+	MockOnly                                            bool `json:"mock_only"` // a real model may do better
 }
 
 func loadEvaluation(t *testing.T) []evaluation {
@@ -115,52 +115,6 @@ func loadEvaluation(t *testing.T) []evaluation {
 		t.Fatal(err)
 	}
 	return cases
-}
-
-// TestMockContractEvaluation runs the brief dataset through the mock and the real
-// pipeline. It proves contract behavior only and says nothing about Claude's accuracy.
-func TestMockContractEvaluation(t *testing.T) {
-	cases := loadEvaluation(t)
-	passed := 0
-	for _, tc := range cases {
-		if t.Run(tc.Name, func(t *testing.T) {
-			ctx, tx := withFixtures(t)
-			p := segment.Previewer{Model: llm.Mock{}, DB: tx, Now: func() time.Time { return fixedT }}
-			got, err := p.Preview(ctx, tc.Brief)
-			if tc.Error != "" {
-				var problem *segment.Error
-				if !errors.As(err, &problem) || problem.Code != tc.Error || problem.Criterion != tc.Criterion || problem.Phrase != tc.Phrase {
-					t.Fatalf("got %+v, %#v, want %s for %s %q", got, err, tc.Error, tc.Criterion, tc.Phrase)
-				}
-				return
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			counts := segment.Counts{MatchedCustomers: len(tc.Customers), EligibleSMS: tc.SMS, EligibleEmail: tc.Email, PlannedDeliveries: tc.SMS + tc.Email}
-			if got.Status != tc.Status || got.Audience != counts || got.Offer.Percent != tc.Percent ||
-				got.Targeting.City != tc.City || got.Targeting.WindowDays != tc.Days {
-				t.Errorf("got %+v, want %+v", got, tc)
-			}
-			if !slices.Equal(got.ContentPreferences, tc.Preferences) {
-				t.Errorf("got preferences %q, want %q", got.ContentPreferences, tc.Preferences)
-			}
-			recipients, err := segment.Resolve(ctx, tx, segment.Rule{City: got.Targeting.City, WindowDays: got.Targeting.WindowDays}, got.Targeting.EvaluatedAt)
-			if err != nil {
-				t.Fatal(err)
-			}
-			ids := []int64{}
-			for _, r := range recipients {
-				ids = append(ids, r.ID)
-			}
-			if !reflect.DeepEqual(ids, tc.Customers) {
-				t.Errorf("got customers %v, want %v", ids, tc.Customers)
-			}
-		}) {
-			passed++
-		}
-	}
-	t.Logf("mock contract evaluation: %d of %d briefs as expected (not a measure of Claude accuracy)", passed, len(cases))
 }
 
 // TestPreviewEndpoint uses the running stack, its real clock and its own seed data.
@@ -235,6 +189,9 @@ func TestPreviewEndpoint(t *testing.T) {
 		want := http.StatusOK
 		if tc.Error != "" {
 			want = http.StatusUnprocessableEntity
+		}
+		if tc.Error == "invalid_request" {
+			want = http.StatusBadRequest
 		}
 		if status, body := post(t, tc.Brief); status != want {
 			t.Errorf("%s: got %d %s, want %d", tc.Name, status, body, want)

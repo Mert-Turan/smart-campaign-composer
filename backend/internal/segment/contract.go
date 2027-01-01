@@ -52,7 +52,6 @@ const (
 	codeUnsupported    = "unsupported_criteria"
 	codeDiscount       = "invalid_discount"
 	codeModelOutput    = "invalid_model_output"
-	codeModelDown      = "model_unavailable"
 	codeDatabaseDown   = "audience_unavailable"
 )
 

@@ -1,0 +1,12 @@
+# Only for `make eval-live`, after compose.test.yaml. It gives the test container a key and
+# a way out. Every other test runs without both.
+networks:
+  outside: {}
+
+services:
+  test:
+    networks: [default, outside]
+    environment:
+      LIVE_EVAL: ${LIVE_EVAL:?see README.md}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:?see README.md}
+      ANTHROPIC_MODEL: ${ANTHROPIC_MODEL:-}

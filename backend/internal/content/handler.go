@@ -12,6 +12,10 @@ import (
 	"sync"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/promauto"
+
+	"smartcampaign/internal/model"
 	"smartcampaign/internal/service"
 	"smartcampaign/internal/strictjson"
 )
@@ -52,7 +56,6 @@ func (e *Error) Error() string { return e.Code }
 var (
 	errRequest    = &Error{Code: "invalid_request", Message: `Send a JSON object with "base_revision" and "content".`}
 	errNotFound   = &Error{Code: "campaign_not_found", Message: "This campaign does not exist. Analyze the audience again."}
-	errModel      = &Error{Code: "model_unavailable", Message: "The language model did not finish the drafts."}
 	errOutput     = &Error{Code: "invalid_model_output", Message: "The drafts did not pass validation."}
 	errStorage    = &Error{Code: "content_unavailable", Message: "The content could not be loaded or stored."}
 	errSuperseded = &Error{Code: "generation_superseded", Message: "A newer generation replaced this one."}
@@ -88,6 +91,11 @@ func (s *Service) load(ctx context.Context, id string) (campaign, *Error) {
 	}
 	return c, nil
 }
+
+var generations = promauto.NewCounterVec(prometheus.CounterOpts{
+	Name: "smartcampaign_content_generations_total",
+	Help: "Started generations by end: complete, cancelled or an error code. Only complete ones are stored.",
+}, []string{"result"})
 
 // run is one generation in progress.
 type run struct {
@@ -175,9 +183,12 @@ func (s *Service) Generate(w http.ResponseWriter, r *http.Request) {
 	revision, problem := s.generate(ctx, id, func(d delta) error { return send("delta", d) })
 	switch {
 	case r.Context().Err() != nil: // the marketer cancelled or left
+		generations.WithLabelValues("cancelled").Inc()
 	case problem != nil:
+		generations.WithLabelValues(problem.Code).Inc()
 		_ = send("error", problem)
 	default:
+		generations.WithLabelValues("complete").Inc()
 		_ = send("complete", revision)
 	}
 }
@@ -189,6 +200,7 @@ func (s *Service) generate(ctx context.Context, id string, emit func(delta) erro
 		return nil, stopped(ctx, problem)
 	}
 	draft := partial{sent: map[string]string{}}
+	started := time.Now()
 	err := s.Model.GenerateContent(ctx, c.Input, func(chunk []byte) error {
 		if len(draft.buf)+len(chunk) > maxOutput {
 			return errors.New("output is too large")
@@ -200,6 +212,7 @@ func (s *Service) generate(ctx context.Context, id string, emit func(delta) erro
 		}
 		return ctx.Err()
 	})
+	model.Observe("content", started)
 	if err == nil {
 		err = ctx.Err()
 	}
@@ -207,7 +220,8 @@ func (s *Service) generate(ctx context.Context, id string, emit func(delta) erro
 		if !errors.Is(ctx.Err(), context.Canceled) { // cancelling is normal
 			slog.Error("content generation failed", "error", err)
 		}
-		return nil, stopped(ctx, errModel)
+		code := model.Code(err)
+		return nil, stopped(ctx, &Error{Code: code, Message: model.Messages[code]})
 	}
 	var written Content
 	if err := strictjson.Decode(draft.buf, &written); err != nil {

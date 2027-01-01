@@ -107,7 +107,7 @@ test('shows backend explanations only for errors the marketer can fix', () => {
     assert.equal(describeFailure({ code, message }).detail, message)
     assert.notEqual(describeFailure({ code }).detail, '')
   }
-  for (const code of ['invalid_request', 'model_unavailable', 'invalid_model_output', 'audience_unavailable', 'internal_error', 'something_new']) {
+  for (const code of ['invalid_request', 'model_unavailable', 'model_busy', 'model_misconfigured', 'model_declined', 'invalid_model_output', 'audience_unavailable', 'internal_error', 'something_new']) {
     const { title, detail } = describeFailure({ code, message: 'pq: relation "customers" does not exist' })
     assert.ok(title && detail)
     assert.doesNotMatch(title + detail, /pq:/)
