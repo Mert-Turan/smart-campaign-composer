@@ -42,6 +42,9 @@ services:
   migrate:
     <<: *backend
     command: ["migrate"]
+    environment:
+      DATABASE_URL: postgres://campaign:campaign@postgres:5432/campaign
+      SEED_CUSTOMERS: ${SEED_CUSTOMERS:-} # "off" adds only the six fixtures, for a new database
     depends_on:
       postgres:
         condition: service_healthy

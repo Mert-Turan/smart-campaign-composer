@@ -20,7 +20,9 @@ services:
       - /var/lib/postgresql/data
 
   migrate:
-    environment: *test-database
+    environment:
+      <<: *test-database
+      SEED_CUSTOMERS: "off" # only the six fixtures, because tests expect exact counts
 
   api:
     restart: *no-restart

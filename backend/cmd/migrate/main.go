@@ -1,4 +1,5 @@
-// Command migrate applies pending migrations and seed data, then exits.
+// Command migrate applies pending migrations and seed data, then exits. SEED_CUSTOMERS=off
+// leaves only the six fixtures, for tests with exact counts.
 package main
 
 import (
@@ -32,6 +33,16 @@ func run(ctx context.Context) error {
 	}
 	if err := database.Seed(ctx, pool, time.Now()); err != nil {
 		return fmt.Errorf("seed: %w", err)
+	}
+	if os.Getenv("SEED_CUSTOMERS") == "off" {
+		return nil
+	}
+	inserted, err := database.SeedCustomers(ctx, pool, time.Now())
+	if err != nil {
+		return fmt.Errorf("customers: %w", err)
+	}
+	if inserted > 0 {
+		slog.Info("synthetic customers added", "count", inserted)
 	}
 	return nil
 }
